@@ -172,6 +172,61 @@ The completed conversion is a 410 MiB BF16 file with the effective LoRA scale
 folded into `lora_B`:
 `runs/cc12m-realistic-r64-lr5e-5/comfyui_lora.safetensors`.
 
+## DINOv3 PatchGAN fine-tuning
+
+`scripts/train_gan.py` adversarially fine-tunes the realistic rank-64 adapter.
+Real examples are the cached posterior modes decoded back through the VAE, so
+the discriminator compares generated images against `decode(encode(real))`
+instead of learning a VAE reconstruction shortcut. Generated examples start
+from pure Gaussian noise.
+
+The discriminator preserves each native aspect ratio and classifies every
+DINOv3 H+/16 patch. Its frozen prefix is BF16; the last block, final norm, and
+spectral-normalized patch head have FP32 master weights and BF16 computation.
+Training uses patch-balanced hinge losses, DiffAugment, discriminator TTUR,
+gradient clipping, a generator update every five discriminator updates, and
+normalized L2-SP against the starting SFT adapter.
+
+Every sample draws its own shifted-time terminal boundary. The first 17 calls
+of the 20-step trajectory are detached, and gradients recurse through the last
+three conditional CFG calls. The unconditional CFG branch remains detached.
+
+Run the 100-step six-GPU pilot:
+
+```bash
+uv run --extra train torchrun --standalone --nproc_per_node=6 \
+  scripts/train_gan.py \
+  --train-steps 100 \
+  --output-dir runs/diffusiongan-pilot
+```
+
+Run one complete cached-dataset epoch after the pilot succeeds:
+
+```bash
+uv run --extra train torchrun --standalone --nproc_per_node=6 \
+  scripts/train_gan.py \
+  --epochs 1 \
+  --validation-every 100 \
+  --save-every 200 \
+  --keep-checkpoints 10 \
+  --output-dir runs/diffusiongan-cc12m-full
+```
+
+Rank zero logs scalars and a fixed six-image validation table to
+`konakona/diffusiongan`. `WANDB_KEY` is read from `.env` and mapped to W&B's
+standard API-key variable without printing it. Numbered LoRA, discriminator,
+and exact resume-state bundles are written atomically; once there are more
+than ten bundles, the oldest complete bundle is removed. Resume with:
+
+```bash
+uv run --extra train torchrun --standalone --nproc_per_node=6 \
+  scripts/train_gan.py \
+  --train-steps 1000 \
+  --resume-training-state \
+    runs/diffusiongan-cc12m-full/training_state_latest.pt \
+  --output-dir runs/diffusiongan-cc12m-full
+```
+
 ## License
 
 The source code in this repository is released under Apache-2.0. The Krea 2

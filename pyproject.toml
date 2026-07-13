@@ -24,7 +24,9 @@ packages = ["src/krea2"]
 [project.optional-dependencies]
 train = [
     "accelerate>=1.0.0",
+    "python-dotenv>=1.0.1",
     "torchvision",
+    "wandb>=0.22.3",
 ]
 face-reward = [
     "numpy>=1.26.0",

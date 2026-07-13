@@ -1,0 +1,109 @@
+"""Focused tests for GAN trainer orchestration helpers."""
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import torch
+from click.testing import CliRunner
+from safetensors.torch import save_file
+from torch import nn
+
+from krea2.training.gan_trainer import (
+    LoraL2SP,
+    _standard_schedule,
+    ensure_empty_conditioning,
+    fixed_validation_indices,
+    main,
+    rotate_checkpoints,
+)
+
+
+def test_l2sp_is_normalized_per_tensor_against_starting_adapter():
+    first = nn.Parameter(torch.tensor([0.1234567, -0.9876543], dtype=torch.float32))
+    second = nn.Parameter(torch.tensor([0.2345678, -0.8765432], dtype=torch.float32))
+    regularizer = LoraL2SP([first, second])
+    initial_loss = regularizer()
+    initial_loss.backward()
+    assert initial_loss.item() == 0.0
+    assert torch.equal(first.grad, torch.zeros_like(first))
+    assert torch.equal(second.grad, torch.zeros_like(second))
+    first.grad = second.grad = None
+    first_start = first.detach().clone()
+    second_start = second.detach().clone()
+    with torch.no_grad():
+        first.add_(1.0)
+        second.add_(2.0)
+
+    expected_first = torch.tensor(1.0) / first_start.square().mean()
+    expected_second = torch.tensor(4.0) / second_start.square().mean()
+    torch.testing.assert_close(regularizer(), (expected_first + expected_second) * 0.5)
+
+
+def test_checkpoint_rotation_deletes_oldest_complete_bundles(tmp_path):
+    for step in range(1, 13):
+        for prefix, suffix in (
+            ("lora_step", ".safetensors"),
+            ("discriminator_step", ".safetensors"),
+            ("training_state_step", ".pt"),
+        ):
+            (tmp_path / f"{prefix}_{step:06d}{suffix}").write_bytes(b"state")
+
+    removed = rotate_checkpoints(tmp_path, keep=10)
+
+    assert removed == [1, 2]
+    for step in (1, 2):
+        assert not list(tmp_path.glob(f"*_step_{step:06d}.*"))
+    for step in range(3, 13):
+        assert len(list(tmp_path.glob(f"*_step_{step:06d}.*"))) == 3
+
+
+def test_validation_indices_are_fixed_unique_and_seeded():
+    first = fixed_validation_indices(100, 6, 123)
+    second = fixed_validation_indices(100, 6, 123)
+    different = fixed_validation_indices(100, 6, 124)
+    assert first == second
+    assert first != different
+    assert len(first) == len(set(first)) == 6
+
+
+def test_deployment_validation_schedule_uses_twenty_steps():
+    schedule = _standard_schedule(
+        latent_height=64,
+        latent_width=64,
+        compression=8,
+        patch=2,
+        steps=20,
+        y1=0.5,
+        y2=1.15,
+        mu=None,
+        device=torch.device("cpu"),
+    )
+    assert schedule.shape == (1, 21)
+    assert schedule[0, 0].item() == 1.0
+    assert schedule[0, -1].item() == 0.0
+    assert torch.all(schedule[:, 1:] < schedule[:, :-1])
+
+
+def test_existing_empty_conditioning_is_loaded_without_encoder(tmp_path):
+    path = tmp_path / "empty.safetensors"
+    expected_text = torch.randn(1, 4, 2, 3, dtype=torch.bfloat16)
+    expected_mask = torch.ones(1, 4, dtype=torch.bool)
+    save_file(
+        {"text_embeddings": expected_text, "text_masks": expected_mask}, str(path)
+    )
+    distributed = SimpleNamespace(is_main=True, barrier=lambda: None)
+
+    text, mask = ensure_empty_conditioning(
+        path, distributed=distributed, quantization_type="rowwise"
+    )
+
+    torch.testing.assert_close(text, expected_text)
+    assert torch.equal(mask, expected_mask)
+
+
+def test_cli_documents_twenty_step_defaults():
+    result = CliRunner().invoke(main, ["--help"])
+    assert result.exit_code == 0
+    assert "--steps INTEGER" in result.output
+    assert "[default: 20]" in result.output
+    assert Path("scripts/train_gan.py").is_file()

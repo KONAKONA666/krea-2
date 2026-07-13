@@ -114,6 +114,7 @@ def load_lora_into_int8_model(
 def build_int8_transformer(
     mmdit_config=single_mmdit_large_wide,
     checkpoint="oss_raw",
+    checkpoint_path=None,
     device="cuda",
     dtype=torch.bfloat16,
     lora=None,
@@ -134,7 +135,16 @@ def build_int8_transformer(
         skip=("first", "last", "tmlp", "tproj", "txtmlp"),
         quantization_type=quantization_type,
     )
-    load_int8_state_dict(mmdit, checkpoints[checkpoint], device=device, dtype=dtype)
+    source = (
+        os.fspath(Path(checkpoint_path).expanduser())
+        if checkpoint_path is not None
+        else checkpoints[checkpoint]
+    )
+    if not source:
+        raise ValueError(
+            f"checkpoint {checkpoint!r} has no configured path; pass checkpoint_path"
+        )
+    load_int8_state_dict(mmdit, source, device=device, dtype=dtype)
     if lora is not None:
         config = load_lora_into_int8_model(mmdit, lora, extra_scale=lora_scale)
         click.echo(
@@ -160,15 +170,15 @@ def build_int8_transformer(
     return mmdit.eval().requires_grad_(False)
 
 
-def build_int8_conditioners(
+def build_int8_text_encoder(
     text_encoder_config=qwen3_vl_4b,
     device="cuda",
     dtype=torch.bfloat16,
     bf16_text_encoder=False,
     quantization_type="blockwise",
 ):
-    """Build the VAE and text conditioner without loading the KREA DiT."""
-    encoder = Qwen3VLConditionerLowMem(
+    """Build only the text conditioner, for one-shot cache preparation."""
+    return Qwen3VLConditionerLowMem(
         text_encoder_config.model_id,
         text_encoder_config.max_length,
         select_layers=text_encoder_config.select_layers,
@@ -183,9 +193,31 @@ def build_int8_conditioners(
         ),
     )
 
+
+def build_int8_autoencoder(device="cuda", dtype=torch.bfloat16):
+    """Build only the decode-optimized KREA autoencoder."""
     ae = QwenAutoencoder()
     optimize_vae_decode(ae.ae)
-    ae = ae.to(device=device, dtype=dtype).eval().requires_grad_(False)
+    return ae.to(device=device, dtype=dtype).eval().requires_grad_(False)
+
+
+def build_int8_conditioners(
+    text_encoder_config=qwen3_vl_4b,
+    device="cuda",
+    dtype=torch.bfloat16,
+    bf16_text_encoder=False,
+    quantization_type="blockwise",
+):
+    """Build the VAE and text conditioner without loading the KREA DiT."""
+    encoder = build_int8_text_encoder(
+        text_encoder_config=text_encoder_config,
+        device=device,
+        dtype=dtype,
+        bf16_text_encoder=bf16_text_encoder,
+        quantization_type=quantization_type,
+    )
+
+    ae = build_int8_autoencoder(device=device, dtype=dtype)
 
     return ae, encoder
 
