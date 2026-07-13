@@ -233,6 +233,14 @@ def _reduce_metrics(metrics: dict[str, object], distributed) -> dict[str, float]
     return reduced
 
 
+def _synchronize_discriminator_head_buffers(discriminator, distributed) -> None:
+    """Keep spectral-normalization power vectors identical on every rank."""
+    if not distributed.enabled:
+        return
+    for buffer in discriminator.head.buffers():
+        dist.broadcast(buffer, src=0)
+
+
 def _grad_norm(parameters: list[nn.Parameter], max_norm: float) -> torch.Tensor:
     if max_norm > 0:
         return torch.nn.utils.clip_grad_norm_(parameters, max_norm)
@@ -1103,6 +1111,7 @@ def _run_training(
             )
         except RuntimeError as exc:
             raise click.ClickException(str(exc)) from exc
+    _synchronize_discriminator_head_buffers(discriminator, distributed)
     discriminator_groups = discriminator.optimizer_param_groups(
         backbone_lr=discriminator_backbone_lr,
         head_lr=discriminator_head_lr,

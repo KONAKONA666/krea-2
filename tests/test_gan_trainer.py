@@ -17,6 +17,7 @@ from krea2.training.gan_trainer import (
     _rng_from_wire,
     _rng_to_wire,
     _standard_schedule,
+    _synchronize_discriminator_head_buffers,
     ensure_empty_conditioning,
     fixed_validation_indices,
     load_discriminator_initialization,
@@ -202,6 +203,22 @@ def test_pretrained_discriminator_init_rejects_wrong_tail_depth(tmp_path):
         load_discriminator_initialization(
             TinyInitDiscriminator(), path, unfrozen_dino_blocks=1
         )
+
+
+def test_discriminator_head_buffers_are_broadcast_from_rank_zero(monkeypatch):
+    discriminator = TinyInitDiscriminator()
+    buffers = list(discriminator.head.buffers())
+    calls = []
+
+    def fake_broadcast(tensor, *, src):
+        calls.append((tensor, src))
+
+    monkeypatch.setattr("krea2.training.gan_trainer.dist.broadcast", fake_broadcast)
+    distributed = SimpleNamespace(enabled=True)
+    _synchronize_discriminator_head_buffers(discriminator, distributed)
+
+    assert [tensor for tensor, _ in calls] == buffers
+    assert all(src == 0 for _, src in calls)
 
 
 @pytest.mark.cuda
