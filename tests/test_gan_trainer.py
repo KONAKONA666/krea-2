@@ -3,6 +3,7 @@
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 import torch
 from click.testing import CliRunner
 from safetensors.torch import save_file
@@ -14,6 +15,7 @@ from krea2.training.gan_trainer import (
     ensure_empty_conditioning,
     fixed_validation_indices,
     main,
+    move_adam_moments,
     rotate_checkpoints,
 )
 
@@ -107,3 +109,22 @@ def test_cli_documents_twenty_step_defaults():
     assert "--steps INTEGER" in result.output
     assert "[default: 20]" in result.output
     assert Path("scripts/train_gan.py").is_file()
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is unavailable")
+def test_adam_moments_can_reside_on_cpu_between_generator_updates():
+    parameter = nn.Parameter(torch.ones(8, device="cuda"))
+    optimizer = torch.optim.AdamW([parameter], lr=1e-3)
+    parameter.grad = torch.ones_like(parameter)
+    optimizer.step()
+
+    move_adam_moments(optimizer, "cpu")
+    state = optimizer.state[parameter]
+    assert state["exp_avg"].device.type == "cpu"
+    assert state["exp_avg_sq"].device.type == "cpu"
+
+    move_adam_moments(optimizer, parameter.device)
+    assert state["exp_avg"].device.type == "cuda"
+    parameter.grad = torch.ones_like(parameter)
+    optimizer.step()

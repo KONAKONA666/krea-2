@@ -202,6 +202,21 @@ def _grad_norm(parameters: list[nn.Parameter], max_norm: float) -> torch.Tensor:
     return torch.stack(norms).norm(2)
 
 
+_ADAM_MOMENT_KEYS = ("exp_avg", "exp_avg_sq", "max_exp_avg_sq")
+
+
+def move_adam_moments(
+    optimizer: torch.optim.Optimizer, device: torch.device | str
+) -> None:
+    """Move Adam's large moments without moving its scalar step counters."""
+    device = torch.device(device)
+    for state in optimizer.state.values():
+        for key in _ADAM_MOMENT_KEYS:
+            value = state.get(key)
+            if isinstance(value, torch.Tensor) and value.device != device:
+                state[key] = value.to(device=device, non_blocking=False)
+
+
 def _save_safetensors_atomic(tensors: dict[str, torch.Tensor], path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
@@ -983,6 +998,7 @@ def _run_training(
         "dino_weights": str(dino_weights),
         "quantization_type": quantization_type,
         "wandb_project": wandb_project,
+        "generator_optimizer_moment_offload": "cpu_between_updates",
     }
     if resume_state is not None:
         try:
@@ -1012,6 +1028,7 @@ def _run_training(
         generator_step = int(metadata["generator_step"])
         discriminator_step = int(metadata["discriminator_step"])
         wandb_run_id = metadata["wandb_run_id"]
+        move_adam_moments(generator_optimizer, "cpu")
 
     generator_ddp = (
         DistributedDataParallel(
@@ -1065,6 +1082,7 @@ def _run_training(
         "trainable_discriminator_parameters": sum(
             p.numel() for p in discriminator_parameters
         ),
+        "generator_optimizer_moment_offload": "cpu_between_updates",
     }
     logger = WandbLogger(
         rank=distributed.rank,
@@ -1315,7 +1333,9 @@ def _run_training(
                 require_distributed_finite(
                     distributed, "generator gradients", generator_grad_norm
                 )
+                move_adam_moments(generator_optimizer, device)
                 generator_optimizer.step()
+                move_adam_moments(generator_optimizer, "cpu")
                 generator_step += 1
                 generator_optimizer.zero_grad(set_to_none=True)
                 generator_metrics = {
