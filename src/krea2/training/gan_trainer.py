@@ -175,6 +175,47 @@ def require_distributed_finite(distributed, name: str, *values) -> None:
         raise FloatingPointError(f"non-finite GAN value detected: {name}")
 
 
+_TENSOR_WIRE_KEY = "__krea2_tensor__"
+
+
+def _rng_to_wire(value):
+    """Convert RNG tensors to plain Python containers for distributed pickle."""
+    if isinstance(value, torch.Tensor):
+        tensor = value.detach().cpu().contiguous()
+        return {
+            _TENSOR_WIRE_KEY: True,
+            "dtype": str(tensor.dtype).removeprefix("torch."),
+            "shape": list(tensor.shape),
+            "values": tensor.reshape(-1).tolist(),
+        }
+    if isinstance(value, dict):
+        return {key: _rng_to_wire(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_rng_to_wire(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_rng_to_wire(item) for item in value)
+    return value
+
+
+def _rng_from_wire(value):
+    if isinstance(value, dict) and value.get(_TENSOR_WIRE_KEY) is True:
+        dtype = getattr(torch, value["dtype"])
+        return torch.tensor(value["values"], dtype=dtype).reshape(value["shape"])
+    if isinstance(value, dict):
+        return {key: _rng_from_wire(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_rng_from_wire(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_rng_from_wire(item) for item in value)
+    return value
+
+
+def gather_rng_states(distributed) -> list[dict]:
+    local = _rng_to_wire(capture_rng_state(distributed.device))
+    gathered = gather_objects(local, distributed)
+    return [_rng_from_wire(item) for item in gathered]
+
+
 def _as_float(value) -> float:
     if isinstance(value, torch.Tensor):
         return float(value.detach().float().mean().item())
@@ -1149,7 +1190,7 @@ def _run_training(
         distributed.barrier()
 
     def save_checkpoint(step: int) -> None:
-        rank_rng_states = gather_objects(capture_rng_state(device), distributed)
+        rank_rng_states = gather_rng_states(distributed)
         if distributed.is_main:
             state_path, removed = save_numbered_checkpoint(
                 output_dir=output_dir,

@@ -11,6 +11,8 @@ from torch import nn
 
 from krea2.training.gan_trainer import (
     LoraL2SP,
+    _rng_from_wire,
+    _rng_to_wire,
     _standard_schedule,
     ensure_empty_conditioning,
     fixed_validation_indices,
@@ -128,3 +130,27 @@ def test_adam_moments_can_reside_on_cpu_between_generator_updates():
     assert state["exp_avg"].device.type == "cuda"
     parameter.grad = torch.ones_like(parameter)
     optimizer.step()
+
+
+def test_rng_wire_format_contains_no_tensors_and_roundtrips():
+    original = {
+        "torch": torch.arange(8, dtype=torch.uint8),
+        "cuda": None,
+        "nested": (torch.tensor([1, 2], dtype=torch.int64), ["value"]),
+    }
+    wire = _rng_to_wire(original)
+
+    def contains_tensor(value):
+        if isinstance(value, torch.Tensor):
+            return True
+        if isinstance(value, dict):
+            return any(contains_tensor(item) for item in value.values())
+        if isinstance(value, (list, tuple)):
+            return any(contains_tensor(item) for item in value)
+        return False
+
+    assert not contains_tensor(wire)
+    restored = _rng_from_wire(wire)
+    assert torch.equal(restored["torch"], original["torch"])
+    assert torch.equal(restored["nested"][0], original["nested"][0])
+    assert restored["nested"][1] == ["value"]
