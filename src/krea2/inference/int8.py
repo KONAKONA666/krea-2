@@ -111,18 +111,16 @@ def load_lora_into_int8_model(
     return config
 
 
-def build_int8_pipeline(
+def build_int8_transformer(
     mmdit_config=single_mmdit_large_wide,
-    text_encoder_config=qwen3_vl_4b,
     checkpoint="oss_raw",
     device="cuda",
     dtype=torch.bfloat16,
-    bf16_text_encoder=False,
     lora=None,
     lora_scale=1.0,
     quantization_type="blockwise",
 ):
-    """Build the autoencoder, text encoder and INT8 MMDiT on `device`.
+    """Build the INT8 MMDiT on ``device`` without loading conditioners.
 
     The DiT is built on meta, eligible linears are swapped for INT8Linear
     shells, and the checkpoint is streamed straight into int8 on the GPU.
@@ -159,7 +157,17 @@ def build_int8_pipeline(
                 "flow_convention metadata; adapters trained before the "
                 "t=1-noise/t=0-data fix can leave generations as noise."
             )
-    mmdit.eval().requires_grad_(False)
+    return mmdit.eval().requires_grad_(False)
+
+
+def build_int8_conditioners(
+    text_encoder_config=qwen3_vl_4b,
+    device="cuda",
+    dtype=torch.bfloat16,
+    bf16_text_encoder=False,
+    quantization_type="blockwise",
+):
+    """Build the VAE and text conditioner without loading the KREA DiT."""
     encoder = Qwen3VLConditionerLowMem(
         text_encoder_config.model_id,
         text_encoder_config.max_length,
@@ -178,6 +186,38 @@ def build_int8_pipeline(
     ae = QwenAutoencoder()
     optimize_vae_decode(ae.ae)
     ae = ae.to(device=device, dtype=dtype).eval().requires_grad_(False)
+
+    return ae, encoder
+
+
+def build_int8_pipeline(
+    mmdit_config=single_mmdit_large_wide,
+    text_encoder_config=qwen3_vl_4b,
+    checkpoint="oss_raw",
+    device="cuda",
+    dtype=torch.bfloat16,
+    bf16_text_encoder=False,
+    lora=None,
+    lora_scale=1.0,
+    quantization_type="blockwise",
+):
+    """Build the autoencoder, text encoder and INT8 MMDiT on ``device``."""
+    mmdit = build_int8_transformer(
+        mmdit_config=mmdit_config,
+        checkpoint=checkpoint,
+        device=device,
+        dtype=dtype,
+        lora=lora,
+        lora_scale=lora_scale,
+        quantization_type=quantization_type,
+    )
+    ae, encoder = build_int8_conditioners(
+        text_encoder_config=text_encoder_config,
+        device=device,
+        dtype=dtype,
+        bf16_text_encoder=bf16_text_encoder,
+        quantization_type=quantization_type,
+    )
 
     return mmdit, ae, encoder
 

@@ -11,6 +11,11 @@ from torchvision.transforms import functional as TF
 from krea2.inference.sampling import prepare, timesteps
 
 
+def _model_config(model):
+    """Read static model configuration through wrappers such as DDP."""
+    return getattr(model, "module", model).config
+
+
 def shifted_random_times(
     batch: int,
     seq_len: int,
@@ -171,7 +176,7 @@ def draft_sample_images(
     device = next(model.parameters()).device
     dtype = torch.bfloat16
     width = height = 512
-    patch = model.config.patch
+    patch = _model_config(model).patch
     latent_h = height // ae.compression
     latent_w = width // ae.compression
     gen = torch.Generator(device=device).manual_seed(seed)
@@ -388,7 +393,7 @@ def flow_matching_loss(
     high_noise_shift=0.5,
 ):
     x0 = torch.randn_like(x1)
-    patch = model.config.patch
+    patch = _model_config(model).patch
     image_tokens = (x1.shape[-2] // patch) * (x1.shape[-1] // patch)
     t = shifted_random_times(
         x1.shape[0],

@@ -80,6 +80,56 @@ export OSS_RAW=/models/krea2-raw.safetensors
 export OSS_TURBO=/models/krea2-turbo.safetensors
 ```
 
+## Large-scale cached SFT
+
+Large datasets can be preprocessed into sharded BF16 VAE latents and packed
+Qwen3-VL text embeddings. `cc12m-realistic` reads image paths from `local_path`
+and captions from `caption_llava_short` by default. The 42,320-row realistic
+subset is assigned to the closest of four aspect ratios using symmetric
+log-aspect distance, then resized without stretching and center-cropped:
+
+- 1:1 at 512x512
+- 2:3 at 512x768
+- 3:2 at 768x512
+- 16:9 at 768x432
+
+The data is 65.4% landscape with a median aspect ratio of 1.498. Among the
+tested fourth buckets, 16:9 minimized both mean crop loss and 95th-percentile
+crop loss. Cache shards contain only one resolution.
+
+Precompute with all six local GPUs. Shards are atomic and matching completed
+shards are skipped when the command is restarted:
+
+```bash
+uv run --extra train torchrun --standalone --nproc_per_node=6 \
+  scripts/cache_sft_dataset.py \
+  --csv /home/gpuhead-2/cc12m/photography.csv \
+  --dataset-format cc12m-realistic \
+  --caption-column caption_llava_short \
+  --output-dir /home/gpuhead-2/cc12m/krea2_sft_cache_multires_short \
+  --aspect-buckets --shard-size 128 --batch-size 1 --num-workers 4
+```
+
+Launch DDP training with `torchrun`. `--batch-size` is per GPU; this command
+uses a global batch of six. The sampler keeps every DDP update at one resolution
+on all ranks and pads each bucket independently, adding 16 deterministic samples
+so every rank performs the same 7,056 updates.
+
+```bash
+export OSS_RAW=/home/gpuhead-2/krea2-raw.safetensors
+uv run --extra train torchrun --standalone --nproc_per_node=6 scripts/train.py \
+  --objective sft \
+  --cache-dir /home/gpuhead-2/cc12m/krea2_sft_cache_multires_short \
+  --epochs 1 --batch-size 1 \
+  --rank 64 --lora-alpha 64 --lora-target all --lr 5e-5 \
+  --checkpoint oss_raw --quantization-type rowwise --compile-mode none \
+  --seed 42 --num-workers 2 --save-every 1000 \
+  --save-training-state \
+    runs/cc12m-realistic-r64-lr5e-5/training_state.pt \
+  --skip-final-sample \
+  --output-dir runs/cc12m-realistic-r64-lr5e-5
+```
+
 ## License
 
 The source code in this repository is released under Apache-2.0. The Krea 2

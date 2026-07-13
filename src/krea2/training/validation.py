@@ -25,6 +25,8 @@ def read_sample_prompts(
     validation_csv: str | Path | None,
     validation_prompts: str | Path | None,
     trigger_word: str | None,
+    dataset_format: str = "image-prompt",
+    caption_column: str | None = None,
 ) -> tuple[list[str], Path]:
     """Load the prompt source shared by validation and final sampling."""
     if validation_prompts is not None:
@@ -35,7 +37,11 @@ def read_sample_prompts(
         prompts = PromptDataset(source).prompts
     else:
         source = Path(validation_csv or csv_path)
-        prompts = read_csv_prompts(source)
+        prompts = read_csv_prompts(
+            source,
+            dataset_format=dataset_format,
+            caption_column=caption_column,
+        )
     if objective in {"draft", "sft"}:
         prompts = apply_trigger_word(prompts, trigger_word)
     return prompts, source
@@ -50,6 +56,8 @@ def choose_final_sample_prompt(
     validation_prompts: str | Path | None,
     trigger_word: str | None,
     seed: int,
+    dataset_format: str = "image-prompt",
+    caption_column: str | None = None,
 ) -> tuple[str, int, Path]:
     prompts, source = read_sample_prompts(
         objective=objective,
@@ -58,6 +66,8 @@ def choose_final_sample_prompt(
         validation_csv=validation_csv,
         validation_prompts=validation_prompts,
         trigger_word=trigger_word,
+        dataset_format=dataset_format,
+        caption_column=caption_column,
     )
     gen = torch.Generator(device="cpu").manual_seed(int(seed))
     index = int(torch.randint(len(prompts), (1,), generator=gen).item())
@@ -74,6 +84,8 @@ def choose_validation_prompts(
     trigger_word: str | None,
     size: int,
     seed: int,
+    dataset_format: str = "image-prompt",
+    caption_column: str | None = None,
 ) -> tuple[list[str], list[int], Path]:
     """Choose a deterministic random validation subset once per training run."""
     if size <= 0:
@@ -85,6 +97,8 @@ def choose_validation_prompts(
         validation_csv=validation_csv,
         validation_prompts=validation_prompts,
         trigger_word=trigger_word,
+        dataset_format=dataset_format,
+        caption_column=caption_column,
     )
     generator = torch.Generator(device="cpu").manual_seed(int(seed))
     indices = []

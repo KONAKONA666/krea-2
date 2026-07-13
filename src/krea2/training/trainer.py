@@ -7,16 +7,18 @@ adapters inside the main MMDiT blocks are optimized.
 import importlib
 import json
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 import click
 import torch
 from torch import nn
+from torch.nn.parallel import DistributedDataParallel
 from torch.utils.checkpoint import checkpoint
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, DistributedSampler
 
 from krea2.inference.bf16 import checkpoints
-from krea2.inference.int8 import build_int8_pipeline
+from krea2.inference.int8 import build_int8_conditioners, build_int8_transformer
 from krea2.inference.sampling import sample as sample_images
 from krea2.quantization.int8 import (
     LORA_TARGETS,
@@ -38,11 +40,23 @@ from krea2.training.cache import (
     restore_text_encoder_to_device,
 )
 from krea2.training.data import (
+    DATASET_FORMATS,
     CachedSFTDataset,
     ImagePromptDataset,
     PromptDataset,
     StatefulShuffleBatchSampler,
     sft_dataset_signature,
+)
+from krea2.training.disk_cache import (
+    DiskCachedSFTDataset,
+    DistributedShardSampler,
+    collate_disk_cached_sft,
+)
+from krea2.training.distributed import (
+    destroy_distributed,
+    gather_objects,
+    initialize_distributed,
+    reduce_mean,
 )
 from krea2.training.objectives import (
     cached_flow_loss,
@@ -162,6 +176,10 @@ def save_training_summary(
     step_times: list[float],
     timing_warmup_steps: int = 0,
     peak_cuda_memory_bytes: int | None = None,
+    world_size: int = 1,
+    per_device_batch_size: int = 1,
+    dataset_epochs: int | None = None,
+    padded_samples_per_epoch: int = 0,
 ) -> Path:
     timing_warmup_steps = min(
         max(int(timing_warmup_steps), 0), max(len(step_times) - 1, 0)
@@ -180,6 +198,11 @@ def save_training_summary(
         "steps_per_second": len(measured) / max(total, 1e-12),
         "step_times_seconds": step_times,
         "peak_cuda_memory_bytes": peak_cuda_memory_bytes,
+        "world_size": int(world_size),
+        "per_device_batch_size": int(per_device_batch_size),
+        "global_batch_size": int(world_size * per_device_batch_size),
+        "dataset_epochs": dataset_epochs,
+        "padded_samples_per_epoch": int(padded_samples_per_epoch),
         "latency_seconds": {
             "p20": _percentile(measured, 0.2),
             "median": _percentile(measured, 0.5),
@@ -254,6 +277,19 @@ def save_final_sample(
 )
 @click.option("--objective", type=click.Choice(["draft", "flow", "sft"]), required=True)
 @click.option("--csv", "csv_path", default=None, type=click.Path(exists=True))
+@click.option(
+    "--dataset-format",
+    type=click.Choice(DATASET_FORMATS),
+    default="image-prompt",
+    show_default=True,
+)
+@click.option("--caption-column", default=None)
+@click.option(
+    "--cache-dir",
+    default=None,
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    help="SFT only: read precomputed latents and text embeddings from disk",
+)
 @click.option("--prompts", "prompts_path", default=None, type=click.Path(exists=True))
 @click.option("--validation-csv", default=None, type=click.Path(exists=True))
 @click.option("--validation-prompts", default=None, type=click.Path(exists=True))
@@ -362,7 +398,18 @@ def save_final_sample(
 )
 @click.option("--steps", default=28, show_default=True, help="denoising steps")
 @click.option("--cfg", default=4.5, show_default=True, help="CFG scale for DRaFT")
-@click.option("--train-steps", default=1000, show_default=True)
+@click.option(
+    "--train-steps",
+    default=None,
+    type=click.IntRange(1),
+    help="optimizer updates; defaults to 1000 when --epochs is omitted",
+)
+@click.option(
+    "--epochs",
+    default=None,
+    type=click.IntRange(1),
+    help="complete dataset epochs; mutually exclusive with --train-steps",
+)
 @click.option("--batch-size", default=1, show_default=True)
 @click.option("--lr", default=1e-4, show_default=True)
 @click.option("--weight-decay", default=0.1, show_default=True)
@@ -385,7 +432,7 @@ def save_final_sample(
     "--save-training-state",
     default=None,
     type=click.Path(dir_okay=False, path_type=Path),
-    help="SFT only: save an exact resumable state after the final update",
+    help="SFT only: save resumable state at LoRA checkpoints and completion",
 )
 @click.option(
     "--resume-training-state",
@@ -403,7 +450,7 @@ def save_final_sample(
 @click.option("--bf16-text-encoder", is_flag=True, default=False)
 @click.option(
     "--compile-mode",
-    default="default",
+    default="none",
     show_default=True,
     type=click.Choice(["none", "default"]),
     help="compile fixed-shape DiT blocks without CUDA graphs",
@@ -429,6 +476,9 @@ def save_final_sample(
 def main(
     objective,
     csv_path,
+    dataset_format,
+    caption_column,
+    cache_dir,
     prompts_path,
     validation_csv,
     validation_prompts,
@@ -457,6 +507,7 @@ def main(
     steps,
     cfg,
     train_steps,
+    epochs,
     batch_size,
     lr,
     weight_decay,
@@ -485,8 +536,14 @@ def main(
         raise click.ClickException("--reward is required for --objective draft")
     if objective == "draft" and prompts_path is None:
         raise click.ClickException("--prompts is required for --objective draft")
-    if objective in {"flow", "sft"} and csv_path is None:
-        raise click.ClickException(f"--csv is required for --objective {objective}")
+    if objective == "flow" and csv_path is None:
+        raise click.ClickException("--csv is required for --objective flow")
+    if objective == "sft" and (csv_path is None) == (cache_dir is None):
+        raise click.ClickException(
+            "--objective sft requires exactly one of --csv or --cache-dir"
+        )
+    if cache_dir is not None and objective != "sft":
+        raise click.ClickException("--cache-dir is only supported for --objective sft")
     if validation_csv is not None and validation_prompts is not None:
         raise click.ClickException(
             "--validation-csv and --validation-prompts are mutually exclusive"
@@ -499,20 +556,36 @@ def main(
         raise click.ClickException(
             "--cache-latents is only supported for --objective sft"
         )
+    if cache_latents and cache_dir is not None:
+        raise click.ClickException("--cache-latents and --cache-dir are exclusive")
     if validation_step < 0:
         raise click.ClickException("--validation-step must be non-negative")
     validation_enabled = validation_step > 0 or validation_at_start or validation_at_end
+    if cache_dir is not None and (validation_enabled or not skip_final_sample) and (
+        validation_csv is None and validation_prompts is None
+    ):
+        raise click.ClickException(
+            "disk-cached SFT validation/final sampling requires "
+            "--validation-csv or --validation-prompts"
+        )
     if validation_enabled and validation_size <= 0:
         raise click.ClickException(
             "--validation-size must be positive when validation is enabled"
         )
-    if train_steps <= 0:
-        raise click.ClickException("--train-steps must be positive")
+    if train_steps is not None and epochs is not None:
+        raise click.ClickException("--train-steps and --epochs are mutually exclusive")
+    if train_steps is None and epochs is None:
+        train_steps = 1000
     if steps <= 0:
         raise click.ClickException("--steps must be positive")
     validation_steps = steps if validation_steps is None else validation_steps
     if batch_size <= 0:
         raise click.ClickException("--batch-size must be positive")
+    if checkpoint_dit and compile_mode != "none":
+        raise click.ClickException(
+            "--compile-mode default is incompatible with activation checkpointing "
+            "in this PyTorch build; use --compile-mode none or --no-checkpoint-dit"
+        )
     if objective == "draft" and not 1 <= draft_k <= steps:
         raise click.ClickException("--draft-k must be between 1 and --steps")
     if draft_lv_samples and (objective != "draft" or draft_k != 1):
@@ -526,17 +599,19 @@ def main(
             "--resume-lora and --resume-training-state are mutually exclusive"
         )
     if (save_training_state is not None or resume_training_state is not None) and (
-        objective != "sft" or not cache_latents
+        objective != "sft" or not (cache_latents or cache_dir is not None)
     ):
         raise click.ClickException(
-            "training-state save/resume requires --objective sft --cache-latents"
+            "training-state save/resume requires cached --objective sft"
         )
     if (save_training_state is not None or resume_training_state is not None) and (
-        num_workers != 0
+        cache_dir is None and num_workers != 0
     ):
         raise click.ClickException(
             "exact training-state save/resume requires --num-workers 0"
         )
+    distributed = initialize_distributed()
+    echo = click.echo if distributed.is_main else lambda *args, **kwargs: None
     rank = int(rank)
     resume_state = (
         load_training_state(resume_training_state)
@@ -544,20 +619,35 @@ def main(
         else None
     )
     initial_step = 0 if resume_state is None else int(resume_state["global_step"])
-    final_step = initial_step + int(train_steps)
     torch.manual_seed(seed)
     reward_init_kw = parse_json_dict(reward_init_kwargs)
     reward_obj = load_reward(reward, reward_init_kw) if objective == "draft" else None
     reward_kw = parse_json_dict(reward_kwargs)
 
-    model, ae, encoder = build_int8_pipeline(
+    model = build_int8_transformer(
         checkpoint=checkpoint,
-        bf16_text_encoder=bf16_text_encoder,
+        device=distributed.device,
         quantization_type=quantization_type,
     )
+    need_conditioners = not (
+        objective == "sft"
+        and cache_dir is not None
+        and not validation_enabled
+        and skip_final_sample
+    )
+    if need_conditioners:
+        ae, encoder = build_int8_conditioners(
+            device=distributed.device,
+            bf16_text_encoder=bf16_text_encoder,
+            quantization_type=quantization_type,
+        )
+    else:
+        ae = encoder = None
     model.eval()
-    ae.eval()
-    encoder.eval()
+    if ae is not None:
+        ae.eval()
+    if encoder is not None:
+        encoder.eval()
     targets = add_lora_to_int8_blocks(model, rank=rank, alpha=lora_alpha)
     for module in model.modules():
         if isinstance(module, LinearLoraINT8):
@@ -580,6 +670,20 @@ def main(
     if resume_state is not None:
         opt.load_state_dict(resume_state["optimizer"])
     train_device = next(model.parameters()).device
+    training_model = (
+        DistributedDataParallel(
+            model,
+            device_ids=[distributed.local_rank],
+            output_device=distributed.local_rank,
+            broadcast_buffers=False,
+            find_unused_parameters=False,
+        )
+        if distributed.enabled
+        else model
+    )
+    torch.manual_seed(seed + distributed.rank)
+    if train_device.type == "cuda":
+        torch.cuda.manual_seed(seed + distributed.rank)
 
     fixed_validation_prompts = []
     fixed_validation_indices = []
@@ -602,11 +706,13 @@ def main(
             trigger_word=trigger_word,
             size=validation_size,
             seed=validation_seed,
+            dataset_format=dataset_format,
+            caption_column=caption_column,
         )
         validation_encoder = build_validation_encoder(
             encoder, fixed_validation_prompts, train_device
         )
-        click.echo(
+        echo(
             f"fixed {len(fixed_validation_prompts)} validation prompts from "
             f"{fixed_validation_source} with indices={fixed_validation_indices}"
         )
@@ -614,6 +720,7 @@ def main(
     cached_sft = False
     dataset_signature = None
     offloaded_vae_modules: list[str] = []
+    cache_on_disk = False
     if objective == "draft":
         prompt_dataset = PromptDataset(prompts_path)
         dataset = build_draft_text_cache(
@@ -626,12 +733,26 @@ def main(
         offload_text_encoder_to_cpu(encoder)
         offloaded_vae_modules = offload_vae_encoder_to_cpu(ae)
         moved = ", ".join(offloaded_vae_modules) if offloaded_vae_modules else "none"
-        click.echo(
+        echo(
             f"cached {len(dataset)} DRaFT prompts in CPU RAM, moved text encoder "
             f"to CPU, and moved VAE encode modules to CPU: {moved}"
         )
+    elif cache_dir is not None:
+        dataset = DiskCachedSFTDataset(cache_dir)
+        dataset_signature = dataset.fingerprint
+        cached_sft = True
+        cache_on_disk = True
+        echo(
+            f"using disk SFT cache rows={len(dataset)} "
+            f"shards={len(dataset.shards)} fingerprint={dataset.fingerprint[:12]}"
+        )
     else:
-        image_dataset = ImagePromptDataset(csv_path, size=512)
+        image_dataset = ImagePromptDataset(
+            csv_path,
+            size=512,
+            dataset_format=dataset_format,
+            caption_column=caption_column,
+        )
         dataset_signature = sft_dataset_signature(image_dataset)
         if cache_latents:
             if resume_state is None:
@@ -663,13 +784,13 @@ def main(
                     if offloaded_vae_modules
                     else "none"
                 )
-                click.echo(
+                echo(
                     f"cached {len(dataset)} SFT samples in CPU RAM, moved text "
                     f"encoder and VAE encode modules to CPU: {moved}"
                 )
             else:
                 offload_conditioners_to_cpu(ae, encoder)
-                click.echo(
+                echo(
                     f"cached {len(dataset)} SFT samples in CPU RAM and moved "
                     "VAE/text encoder to CPU"
                 )
@@ -697,6 +818,7 @@ def main(
         "high_noise_shift": float(high_noise_shift),
         "dataset_signature": dataset_signature,
         "dataset_size": len(dataset),
+        "world_size": distributed.world_size,
     }
     if resume_state is not None:
         try:
@@ -705,7 +827,45 @@ def main(
             raise click.ClickException(str(exc)) from exc
 
     exact_sampler = None
-    if save_training_state is not None or resume_state is not None:
+    epoch_sampler = None
+    data_epoch = 0
+    if cache_on_disk:
+        epoch_sampler = DistributedShardSampler(
+            dataset.bucket_shards,
+            batch_size=batch_size,
+            num_replicas=distributed.world_size,
+            rank=distributed.rank,
+            seed=seed + 1_000_000,
+        )
+        if resume_state is not None:
+            sampler_state = resume_state["sampler"]
+            data_epoch = int(sampler_state.get("epoch", 0))
+            epoch_sampler.set_epoch(
+                data_epoch,
+                start_index=int(sampler_state.get("start_index", 0)),
+            )
+        loader = DataLoader(
+            dataset,
+            batch_size=batch_size,
+            sampler=epoch_sampler,
+            drop_last=False,
+            num_workers=num_workers,
+            pin_memory=True,
+            persistent_workers=num_workers > 0,
+            prefetch_factor=2 if num_workers > 0 else None,
+            collate_fn=collate_disk_cached_sft,
+        )
+        exact_sampler = epoch_sampler
+        echo(
+            "resolution-synchronous cache sampler buckets="
+            + ",".join(
+                f"{name}:{count}"
+                for name, count in sorted(epoch_sampler.bucket_sizes.items())
+            )
+            + f" updates_per_epoch={epoch_sampler.updates} "
+            + f"padding={epoch_sampler.padding}"
+        )
+    elif save_training_state is not None or resume_state is not None:
         exact_sampler = StatefulShuffleBatchSampler(
             len(dataset), batch_size, seed=seed + 1_000_000
         )
@@ -720,6 +880,23 @@ def main(
             num_workers=0,
             pin_memory=True,
         )
+    elif distributed.enabled:
+        epoch_sampler = DistributedSampler(
+            dataset,
+            num_replicas=distributed.world_size,
+            rank=distributed.rank,
+            shuffle=True,
+            seed=seed + 1_000_000,
+            drop_last=True,
+        )
+        loader = DataLoader(
+            dataset,
+            batch_size=batch_size,
+            sampler=epoch_sampler,
+            drop_last=True,
+            num_workers=num_workers,
+            pin_memory=True,
+        )
     else:
         loader = DataLoader(
             dataset,
@@ -729,7 +906,17 @@ def main(
             num_workers=num_workers,
             pin_memory=True,
         )
+    if epochs is not None:
+        train_steps = int(epochs) * len(loader)
+    else:
+        train_steps = int(train_steps)
+    final_step = initial_step + train_steps
     data_iter = iter(loader)
+    samples_in_epoch = (
+        epoch_sampler.start_index
+        if isinstance(epoch_sampler, DistributedShardSampler)
+        else 0
+    )
     metadata = {
         "objective": objective,
         "rank": str(rank),
@@ -741,6 +928,9 @@ def main(
         "lora_target": lora_target,
         "trigger_word": trigger_word,
         "cache_latents": str(cache_latents),
+        "cache_dir": "" if cache_dir is None else str(cache_dir),
+        "dataset_format": dataset_format,
+        "caption_column": "" if caption_column is None else caption_column,
         "cache_text": str(objective == "draft"),
         "vae_encoder_offloaded": ",".join(offloaded_vae_modules),
         "flow_convention": "krea_t1_noise_t0_data",
@@ -761,6 +951,10 @@ def main(
         "validation_at_end": str(validation_at_end),
         "initial_step": str(initial_step),
         "final_step": str(final_step),
+        "epochs": "" if epochs is None else str(epochs),
+        "world_size": str(distributed.world_size),
+        "per_device_batch_size": str(batch_size),
+        "global_batch_size": str(batch_size * distributed.world_size),
     }
     if csv_path is not None:
         metadata["csv"] = str(csv_path)
@@ -778,7 +972,7 @@ def main(
     output_dir = Path(output_dir)
 
     validated_steps: set[int] = set()
-    if validation_step > 0 or validation_at_start:
+    if (validation_step > 0 or validation_at_start) and distributed.is_main:
         paths = save_validation_images(
             model,
             ae,
@@ -795,11 +989,16 @@ def main(
             high_noise_shift=high_noise_shift,
         )
         validated_steps.add(initial_step)
-        click.echo(f"saved start validation images to {paths[0].parent}")
+        echo(f"saved start validation images to {paths[0].parent}")
+    distributed.barrier()
 
     if resume_state is not None:
         try:
-            restore_training_rng(resume_state)
+            restore_training_rng(
+                resume_state,
+                rank=distributed.rank,
+                device=train_device,
+            )
         except ValueError as exc:
             raise click.ClickException(str(exc)) from exc
 
@@ -808,7 +1007,12 @@ def main(
     step_times = []
     if train_device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(train_device)
-    with click.progressbar(range(1, train_steps + 1), label="training") as bar:
+    progress = (
+        click.progressbar(range(1, train_steps + 1), label="training")
+        if distributed.is_main
+        else nullcontext(range(1, train_steps + 1))
+    )
+    with progress as bar:
         for local_step in bar:
             step = initial_step + local_step
             sync_if_cuda(train_device)
@@ -816,8 +1020,17 @@ def main(
             try:
                 batch = next(data_iter)
             except StopIteration:
+                data_epoch += 1
+                if epoch_sampler is not None:
+                    epoch_sampler.set_epoch(data_epoch)
+                samples_in_epoch = 0
                 data_iter = iter(loader)
                 batch = next(data_iter)
+            if isinstance(epoch_sampler, DistributedShardSampler):
+                samples_in_epoch += batch_size
+                epoch_sampler.start_index = min(
+                    samples_in_epoch, epoch_sampler.num_samples
+                )
 
             if objective == "draft":
                 images = None
@@ -846,7 +1059,7 @@ def main(
                 )
                 main_lv_samples = 0 if diversity_step else draft_lv_samples
                 out_images = draft_sample_images(
-                    model,
+                    training_model,
                     ae,
                     prompt_list,
                     text_embeddings=text_embeddings,
@@ -856,7 +1069,11 @@ def main(
                     steps=steps,
                     draft_k=draft_k,
                     guidance=cfg,
-                    seed=seed + step * batch_size,
+                    seed=(
+                        seed
+                        + step * batch_size
+                        + distributed.rank * 10_000_000
+                    ),
                     y1=y1,
                     y2=y2,
                     mu=mu,
@@ -869,7 +1086,7 @@ def main(
                 pair_indices = None
                 if diversity_step:
                     independent = draft_sample_images(
-                        model,
+                        training_model,
                         ae,
                         prompt_list,
                         text_embeddings=text_embeddings,
@@ -879,7 +1096,12 @@ def main(
                         steps=steps,
                         draft_k=draft_k,
                         guidance=cfg,
-                        seed=seed + 100_000_000 + step * batch_size,
+                        seed=(
+                            seed
+                            + 100_000_000
+                            + step * batch_size
+                            + distributed.rank * 10_000_000
+                        ),
                         y1=y1,
                         y2=y2,
                         mu=mu,
@@ -895,7 +1117,11 @@ def main(
                         (index, independent_offset + index)
                         for index in range(len(prompt_list))
                     ]
-                if draft_image_every > 0 and step % draft_image_every == 0:
+                if (
+                    distributed.is_main
+                    and draft_image_every > 0
+                    and step % draft_image_every == 0
+                ):
                     save_draft_step_images(out_images, reward_prompts, output_dir, step)
                 loss, rewards = reward_loss(
                     reward_obj,
@@ -906,7 +1132,7 @@ def main(
                 )
             elif cached_sft:
                 loss = cached_flow_loss(
-                    model,
+                    training_model,
                     latents,
                     text_embeddings,
                     text_masks,
@@ -918,7 +1144,7 @@ def main(
                 rewards = None
             else:
                 loss = flow_loss(
-                    model,
+                    training_model,
                     ae,
                     encoder,
                     images,
@@ -940,24 +1166,59 @@ def main(
             steps_per_second = 1.0 / max(step_time, 1e-12)
 
             if local_step == 1 or (log_every > 0 and step % log_every == 0):
+                logged_loss = reduce_mean(loss, distributed).item()
                 if rewards is None:
-                    click.echo(
-                        f"step={step} loss={loss.detach().item():.6f} "
+                    echo(
+                        f"step={step} loss={logged_loss:.6f} "
                         f"step_time={step_time:.3f}s "
-                        f"steps_per_second={steps_per_second:.3f}"
+                        f"steps_per_second={steps_per_second:.3f} "
+                        f"global_samples_per_second="
+                        f"{steps_per_second * batch_size * distributed.world_size:.3f}"
                     )
                 else:
-                    click.echo(
-                        f"step={step} loss={loss.detach().item():.6f} "
-                        f"reward={rewards.mean().item():.6f} "
+                    logged_reward = reduce_mean(rewards.mean(), distributed).item()
+                    echo(
+                        f"step={step} loss={logged_loss:.6f} "
+                        f"reward={logged_reward:.6f} "
                         f"step_time={step_time:.3f}s "
                         f"steps_per_second={steps_per_second:.3f}"
                     )
             if save_every > 0 and step % save_every == 0:
-                last_saved_path = save_step(model, output_dir, step, metadata)
-                last_saved_step = step
-                click.echo(f"saved {last_saved_path}")
-            if validation_step > 0 and step % validation_step == 0:
+                rank_rng_states = None
+                if save_training_state is not None:
+                    rank_rng_states = gather_objects(
+                        {
+                            "torch": torch.get_rng_state(),
+                            "cuda": (
+                                torch.cuda.get_rng_state(train_device)
+                                if train_device.type == "cuda"
+                                else None
+                            ),
+                        },
+                        distributed,
+                    )
+                if distributed.is_main:
+                    last_saved_path = save_step(model, output_dir, step, metadata)
+                    last_saved_step = step
+                    echo(f"saved {last_saved_path}")
+                    if save_training_state is not None:
+                        state_path = write_training_state(
+                            save_training_state,
+                            model=model,
+                            optimizer=opt,
+                            dataset=dataset,
+                            sampler=exact_sampler,
+                            global_step=step,
+                            compatibility=state_compatibility,
+                            rank_rng_states=rank_rng_states,
+                        )
+                        echo(f"saved {state_path}")
+                distributed.barrier()
+            if (
+                distributed.is_main
+                and validation_step > 0
+                and step % validation_step == 0
+            ):
                 opt.zero_grad(set_to_none=True)
                 paths = save_validation_images(
                     model,
@@ -975,44 +1236,77 @@ def main(
                     high_noise_shift=high_noise_shift,
                 )
                 validated_steps.add(step)
-                click.echo(f"saved validation images to {paths[0].parent}")
+                echo(f"saved validation images to {paths[0].parent}")
+            if validation_step > 0 and step % validation_step == 0:
+                distributed.barrier()
 
-    if last_saved_step == final_step:
-        path = last_saved_path
-    else:
-        path = save_step(model, output_dir, final_step, metadata)
-    click.echo(f"saved {path}")
+    if distributed.is_main:
+        if last_saved_step == final_step:
+            path = last_saved_path
+        else:
+            path = save_step(model, output_dir, final_step, metadata)
+        echo(f"saved {path}")
+    distributed.barrier()
 
-    summary_path = save_training_summary(
-        output_dir,
-        objective=objective,
-        initial_step=initial_step,
-        final_step=final_step,
-        step_times=step_times,
-        timing_warmup_steps=timing_warmup_steps,
-        peak_cuda_memory_bytes=(
-            torch.cuda.max_memory_allocated(train_device)
-            if train_device.type == "cuda"
-            else None
-        ),
-    )
-    click.echo(f"saved {summary_path}")
+    if distributed.is_main:
+        summary_path = save_training_summary(
+            output_dir,
+            objective=objective,
+            initial_step=initial_step,
+            final_step=final_step,
+            step_times=step_times,
+            timing_warmup_steps=timing_warmup_steps,
+            peak_cuda_memory_bytes=(
+                torch.cuda.max_memory_allocated(train_device)
+                if train_device.type == "cuda"
+                else None
+            ),
+            world_size=distributed.world_size,
+            per_device_batch_size=batch_size,
+            dataset_epochs=epochs,
+            padded_samples_per_epoch=(
+                epoch_sampler.padding
+                if isinstance(epoch_sampler, DistributedShardSampler)
+                else 0
+            ),
+        )
+        echo(f"saved {summary_path}")
 
     if save_training_state is not None:
-        if not isinstance(dataset, CachedSFTDataset) or exact_sampler is None:
+        if not isinstance(dataset, (CachedSFTDataset, DiskCachedSFTDataset)) or (
+            exact_sampler is None
+        ):
             raise click.ClickException("training state requires the cached SFT sampler")
-        state_path = write_training_state(
-            save_training_state,
-            model=model,
-            optimizer=opt,
-            dataset=dataset,
-            sampler=exact_sampler,
-            global_step=final_step,
-            compatibility=state_compatibility,
+        rank_rng_states = gather_objects(
+            {
+                "torch": torch.get_rng_state(),
+                "cuda": (
+                    torch.cuda.get_rng_state(train_device)
+                    if train_device.type == "cuda"
+                    else None
+                ),
+            },
+            distributed,
         )
-        click.echo(f"saved {state_path}")
+        if distributed.is_main:
+            state_path = write_training_state(
+                save_training_state,
+                model=model,
+                optimizer=opt,
+                dataset=dataset,
+                sampler=exact_sampler,
+                global_step=final_step,
+                compatibility=state_compatibility,
+                rank_rng_states=rank_rng_states,
+            )
+            echo(f"saved {state_path}")
+        distributed.barrier()
 
-    if validation_at_end and final_step not in validated_steps:
+    if (
+        distributed.is_main
+        and validation_at_end
+        and final_step not in validated_steps
+    ):
         opt.zero_grad(set_to_none=True)
         paths = save_validation_images(
             model,
@@ -1030,9 +1324,14 @@ def main(
             high_noise_shift=high_noise_shift,
         )
         validated_steps.add(final_step)
-        click.echo(f"saved end validation images to {paths[0].parent}")
+        echo(f"saved end validation images to {paths[0].parent}")
+    distributed.barrier()
 
-    if objective in {"draft", "sft"} and not skip_final_sample:
+    if (
+        distributed.is_main
+        and objective in {"draft", "sft"}
+        and not skip_final_sample
+    ):
         if cached_sft:
             restore_conditioners_to_device(ae, encoder, train_device)
         elif objective == "draft":
@@ -1050,6 +1349,8 @@ def main(
             validation_prompts=validation_prompts,
             trigger_word=trigger_word,
             seed=sample_seed,
+            dataset_format=dataset_format,
+            caption_column=caption_column,
         )
         sample_path = save_final_sample(
             model,
@@ -1067,10 +1368,12 @@ def main(
             mu=mu,
             high_noise_shift=high_noise_shift,
         )
-        click.echo(
+        echo(
             f"saved final sample {sample_path} "
             f"(prompt_index={prompt_index}, prompt_source={prompt_source})"
         )
+    distributed.barrier()
+    destroy_distributed()
 
 
 if __name__ == "__main__":

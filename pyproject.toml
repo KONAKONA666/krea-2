@@ -23,6 +23,7 @@ packages = ["src/krea2"]
 
 [project.optional-dependencies]
 train = [
+    "accelerate>=1.0.0",
     "torchvision",
 ]
 face-reward = [
