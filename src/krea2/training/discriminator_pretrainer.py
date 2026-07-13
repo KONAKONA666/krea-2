@@ -991,10 +991,6 @@ def _run_training(
                         )
                         target_reached = True
                         if distributed.is_main:
-                            logger.log_scalars(
-                                {"pretrain/validation/target_reached": 1.0},
-                                step=step,
-                            )
                             echo(
                                 f"healthy validation target reached at step={step}; "
                                 "stopping before small-data overfit"
