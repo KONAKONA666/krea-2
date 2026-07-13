@@ -130,6 +130,48 @@ uv run --extra train torchrun --standalone --nproc_per_node=6 scripts/train.py \
   --output-dir runs/cc12m-realistic-r64-lr5e-5
 ```
 
+`--compile-mode none` is intentional on the six local RTX 4090 GPUs. With the
+installed PyTorch build, compiled blocks are incompatible with activation
+checkpoint recomputation, while disabling checkpointing exceeds 24 GiB at the
+3:2 and 2:3 resolutions.
+
+### Completed CC12M realistic run
+
+The local six-GPU run completed one epoch on all 42,320 rows. Bucket-wise DDP
+padding added 16 deterministic repeats, for 7,056 optimizer updates at global
+batch size six. The final run used rank/alpha 64, all LoRA linears, and learning
+rate `5e-5`.
+
+No trigger word was used. The adapter metadata contains an empty
+`trigger_word`, and inference prompts should be ordinary natural-language
+descriptions without a special token.
+
+Run artifacts:
+
+- Final training LoRA:
+  `runs/cc12m-realistic-r64-lr5e-5/lora_step_007056.safetensors`
+- Latest training LoRA:
+  `runs/cc12m-realistic-r64-lr5e-5/lora_latest.safetensors`
+- Exact optimizer/RNG/sampler resume state:
+  `runs/cc12m-realistic-r64-lr5e-5/training_state.pt`
+- Training metrics:
+  `runs/cc12m-realistic-r64-lr5e-5/training_summary.json`
+- Disk cache manifest:
+  `/home/gpuhead-2/cc12m/krea2_sft_cache_multires_short/manifest.json`
+
+The final adapter contains 224 rank-64 LoRA modules and strictly reloads into
+the row-wise INT8 raw model. Convert it for ComfyUI with:
+
+```bash
+uv run scripts/convert_lora_to_comfyui.py \
+  runs/cc12m-realistic-r64-lr5e-5/lora_latest.safetensors \
+  runs/cc12m-realistic-r64-lr5e-5/comfyui_lora.safetensors
+```
+
+The completed conversion is a 410 MiB BF16 file with the effective LoRA scale
+folded into `lora_B`:
+`runs/cc12m-realistic-r64-lr5e-5/comfyui_lora.safetensors`.
+
 ## License
 
 The source code in this repository is released under Apache-2.0. The Krea 2
