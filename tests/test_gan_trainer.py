@@ -9,17 +9,40 @@ from click.testing import CliRunner
 from safetensors.torch import save_file
 from torch import nn
 
+from krea2.training.gan_state import trainable_state_tensors
 from krea2.training.gan_trainer import (
+    DISCRIMINATOR_CHECKPOINT_FORMAT,
+    DISCRIMINATOR_CHECKPOINT_VERSION,
     LoraL2SP,
     _rng_from_wire,
     _rng_to_wire,
     _standard_schedule,
     ensure_empty_conditioning,
     fixed_validation_indices,
+    load_discriminator_initialization,
     main,
     move_adam_moments,
     rotate_checkpoints,
 )
+
+
+class TinyInitDiscriminator(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.frozen_prefix = nn.Linear(4, 4)
+        self.tail = nn.Linear(4, 4)
+        self.head = nn.utils.parametrizations.spectral_norm(nn.Linear(4, 1))
+        self.frozen_prefix.requires_grad_(False)
+
+
+def _write_discriminator_init(path, discriminator, *, metadata=None, drop=None):
+    tensors = {
+        name: tensor.clone().contiguous()
+        for name, tensor in trainable_state_tensors(discriminator).items()
+        if name != drop
+    }
+    save_file(tensors, path, metadata=metadata)
+    return tensors
 
 
 def test_l2sp_is_normalized_per_tensor_against_starting_adapter():
@@ -109,8 +132,76 @@ def test_cli_documents_twenty_step_defaults():
     result = CliRunner().invoke(main, ["--help"])
     assert result.exit_code == 0
     assert "--steps INTEGER" in result.output
+    assert "--discriminator-init FILE" in result.output
     assert "[default: 20]" in result.output
     assert Path("scripts/train_gan.py").is_file()
+
+
+def test_pretrained_discriminator_init_strictly_restores_trainable_subset(tmp_path):
+    torch.manual_seed(123)
+    source = TinyInitDiscriminator()
+    with torch.no_grad():
+        for index, parameter in enumerate(
+            (parameter for parameter in source.parameters() if parameter.requires_grad)
+        ):
+            parameter.fill_(index + 0.25)
+    path = tmp_path / "discriminator.safetensors"
+    expected = _write_discriminator_init(
+        path,
+        source,
+        metadata={
+            "format": DISCRIMINATOR_CHECKPOINT_FORMAT,
+            "format_version": DISCRIMINATOR_CHECKPOINT_VERSION,
+            "unfrozen_dino_blocks": "1",
+            "source": "unit-test",
+        },
+    )
+
+    torch.manual_seed(999)
+    target = TinyInitDiscriminator()
+    frozen_before = {
+        name: tensor.clone()
+        for name, tensor in target.frozen_prefix.state_dict().items()
+    }
+    metadata = load_discriminator_initialization(target, path, unfrozen_dino_blocks=1)
+
+    assert metadata["source"] == "unit-test"
+    restored = trainable_state_tensors(target)
+    assert restored.keys() == expected.keys()
+    for name, tensor in restored.items():
+        torch.testing.assert_close(tensor, expected[name], atol=0, rtol=0)
+    for name, tensor in target.frozen_prefix.state_dict().items():
+        torch.testing.assert_close(tensor, frozen_before[name], atol=0, rtol=0)
+
+
+def test_pretrained_discriminator_init_rejects_incomplete_state(tmp_path):
+    discriminator = TinyInitDiscriminator()
+    missing = next(iter(trainable_state_tensors(discriminator)))
+    path = tmp_path / "incomplete.safetensors"
+    _write_discriminator_init(path, discriminator, drop=missing)
+
+    with pytest.raises(RuntimeError, match="state mismatch"):
+        load_discriminator_initialization(
+            TinyInitDiscriminator(), path, unfrozen_dino_blocks=1
+        )
+
+
+def test_pretrained_discriminator_init_rejects_wrong_tail_depth(tmp_path):
+    path = tmp_path / "wrong-depth.safetensors"
+    _write_discriminator_init(
+        path,
+        TinyInitDiscriminator(),
+        metadata={
+            "format": DISCRIMINATOR_CHECKPOINT_FORMAT,
+            "format_version": DISCRIMINATOR_CHECKPOINT_VERSION,
+            "unfrozen_dino_blocks": "2",
+        },
+    )
+
+    with pytest.raises(RuntimeError, match="DINO tail mismatch"):
+        load_discriminator_initialization(
+            TinyInitDiscriminator(), path, unfrozen_dino_blocks=1
+        )
 
 
 @pytest.mark.cuda

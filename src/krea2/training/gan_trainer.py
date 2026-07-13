@@ -19,6 +19,7 @@ import click
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
+from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 from torch import nn
 from torch.nn.parallel import DistributedDataParallel
@@ -59,6 +60,7 @@ from krea2.training.gan_sampling import gan_sample_images
 from krea2.training.gan_state import (
     capture_rng_state,
     load_gan_training_state,
+    load_trainable_state_tensors,
     restore_gan_training_state,
     restore_rng_state,
     trainable_state_tensors,
@@ -77,6 +79,7 @@ class GANConfig:
     output_dir: str
     dino_repo: str
     dino_weights: str
+    discriminator_init: str | None = None
     batch_size: int = 1
     num_workers: int = 0
     seed: int = 42
@@ -258,12 +261,89 @@ def move_adam_moments(
                 state[key] = value.to(device=device, non_blocking=False)
 
 
-def _save_safetensors_atomic(tensors: dict[str, torch.Tensor], path: Path) -> None:
+DISCRIMINATOR_CHECKPOINT_FORMAT = "krea2.dinov3_patch_discriminator"
+DISCRIMINATOR_CHECKPOINT_VERSION = "1"
+
+
+def load_discriminator_initialization(
+    discriminator: nn.Module,
+    path: str | Path,
+    *,
+    unfrozen_dino_blocks: int,
+) -> dict[str, str]:
+    """Strictly load a standalone trainable DINO discriminator checkpoint.
+
+    Legacy GAN discriminator checkpoints did not carry safetensors metadata,
+    so metadata is optional.  When present, its format, version, and DINO tail
+    depth must agree with the discriminator being initialized.
+    """
+    source = Path(path).expanduser()
+    try:
+        with safe_open(source, framework="pt", device="cpu") as handle:
+            metadata = dict(handle.metadata() or {})
+        tensors = load_file(source, device="cpu")
+    except Exception as exc:
+        raise RuntimeError(
+            f"failed to read discriminator initialization {source}: {exc}"
+        ) from exc
+
+    checkpoint_format = metadata.get("format")
+    if checkpoint_format is not None:
+        if checkpoint_format != DISCRIMINATOR_CHECKPOINT_FORMAT:
+            raise RuntimeError(
+                "unsupported discriminator initialization format: "
+                f"{checkpoint_format!r}"
+            )
+        if metadata.get("format_version") != DISCRIMINATOR_CHECKPOINT_VERSION:
+            raise RuntimeError(
+                "unsupported discriminator initialization format version: "
+                f"{metadata.get('format_version')!r}"
+            )
+    checkpoint_blocks = metadata.get("unfrozen_dino_blocks")
+    if checkpoint_blocks is not None:
+        try:
+            checkpoint_blocks_value = int(checkpoint_blocks)
+        except ValueError as exc:
+            raise RuntimeError(
+                "invalid discriminator initialization unfrozen_dino_blocks: "
+                f"{checkpoint_blocks!r}"
+            ) from exc
+        if checkpoint_blocks_value != int(unfrozen_dino_blocks):
+            raise RuntimeError(
+                "discriminator initialization DINO tail mismatch: "
+                f"checkpoint={checkpoint_blocks_value}, "
+                f"requested={int(unfrozen_dino_blocks)}"
+            )
+    nonfinite = sorted(
+        name
+        for name, tensor in tensors.items()
+        if tensor.is_floating_point() and not bool(torch.isfinite(tensor).all())
+    )
+    if nonfinite:
+        raise RuntimeError(
+            f"discriminator initialization contains non-finite tensors: {nonfinite}"
+        )
+    try:
+        load_trainable_state_tensors(discriminator, tensors)
+    except RuntimeError as exc:
+        raise RuntimeError(
+            f"invalid discriminator initialization {source}: {exc}"
+        ) from exc
+    return metadata
+
+
+def _save_safetensors_atomic(
+    tensors: dict[str, torch.Tensor],
+    path: Path,
+    *,
+    metadata: dict[str, str] | None = None,
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     save_file(
         {name: value.detach().cpu().contiguous() for name, value in tensors.items()},
         str(temporary),
+        metadata=metadata,
     )
     temporary.replace(path)
 
@@ -378,7 +458,16 @@ def save_numbered_checkpoint(
     lora_path, discriminator_path, state_path = checkpoint_files(output_dir, step)
     _save_lora_atomic(generator, lora_path, metadata={**metadata, "step": str(step)})
     discriminator_state = trainable_state_tensors(discriminator)
-    _save_safetensors_atomic(discriminator_state, discriminator_path)
+    _save_safetensors_atomic(
+        discriminator_state,
+        discriminator_path,
+        metadata={
+            **metadata,
+            "format": DISCRIMINATOR_CHECKPOINT_FORMAT,
+            "format_version": DISCRIMINATOR_CHECKPOINT_VERSION,
+            "step": str(step),
+        },
+    )
     write_gan_training_state(
         state_path,
         generator=generator,
@@ -628,6 +717,15 @@ def _validate_args(
     default=str(Path.home() / "dinov3_vith16plus_pretrain_lvd1689m-7c1da9a5.pth"),
     show_default=True,
 )
+@click.option(
+    "--discriminator-init",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help=(
+        "Strict trainable DINO patch-discriminator safetensors checkpoint "
+        "used before optimizer and DDP construction."
+    ),
+)
 @click.option("--train-steps", type=int, default=None)
 @click.option("--epochs", type=int, default=None)
 @click.option("--batch-size", type=int, default=1, show_default=True)
@@ -699,6 +797,7 @@ def main(
     output_dir,
     dino_repo,
     dino_weights,
+    discriminator_init,
     train_steps,
     epochs,
     batch_size,
@@ -756,6 +855,11 @@ def main(
     output_dir = Path(output_dir).expanduser().resolve()
     dino_repo = Path(dino_repo).expanduser().resolve()
     dino_weights = Path(dino_weights).expanduser().resolve()
+    discriminator_init = (
+        None
+        if discriminator_init is None
+        else Path(discriminator_init).expanduser().resolve()
+    )
     env_file = Path(env_file).expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -772,6 +876,7 @@ def main(
             output_dir=output_dir,
             dino_repo=dino_repo,
             dino_weights=dino_weights,
+            discriminator_init=discriminator_init,
             train_steps=train_steps,
             epochs=epochs,
             batch_size=batch_size,
@@ -823,6 +928,7 @@ def _run_training(
     output_dir: Path,
     dino_repo: Path,
     dino_weights: Path,
+    discriminator_init: Path | None,
     train_steps: int | None,
     epochs: int | None,
     batch_size: int,
@@ -932,6 +1038,24 @@ def _run_training(
     if distributed.enabled:
         dist.broadcast_object_list(digest_box, src=0)
     initial_lora_digest = str(digest_box[0])
+    discriminator_init_record = None
+    discriminator_init_digest = None
+    discriminator_init_metadata: dict[str, str] = {}
+    if discriminator_init is not None:
+        discriminator_init_record = str(discriminator_init)
+        discriminator_digest_box = [
+            sha256_file(discriminator_init) if distributed.is_main else None
+        ]
+        if distributed.enabled:
+            dist.broadcast_object_list(discriminator_digest_box, src=0)
+        discriminator_init_digest = str(discriminator_digest_box[0])
+    elif resume_state is not None:
+        saved_compatibility = resume_state["compatibility"]
+        discriminator_init_record = saved_compatibility.get("discriminator_init")
+        discriminator_init_digest = saved_compatibility.get("discriminator_init_digest")
+        discriminator_init_metadata = dict(
+            saved_compatibility.get("discriminator_init_metadata") or {}
+        )
 
     echo("loading decode-only VAE")
     ae = build_int8_autoencoder(device=device, dtype=torch.bfloat16)
@@ -966,6 +1090,19 @@ def _run_training(
         unfrozen_blocks=unfrozen_dino_blocks,
         use_bf16_autocast=True,
     )
+    if discriminator_init is not None:
+        echo(
+            "loading pretrained discriminator "
+            f"{discriminator_init} (sha256={discriminator_init_digest[:12]})"
+        )
+        try:
+            discriminator_init_metadata = load_discriminator_initialization(
+                discriminator,
+                discriminator_init,
+                unfrozen_dino_blocks=unfrozen_dino_blocks,
+            )
+        except RuntimeError as exc:
+            raise click.ClickException(str(exc)) from exc
     discriminator_groups = discriminator.optimizer_param_groups(
         backbone_lr=discriminator_backbone_lr,
         head_lr=discriminator_head_lr,
@@ -988,6 +1125,7 @@ def _run_training(
         output_dir=str(output_dir),
         dino_repo=str(dino_repo),
         dino_weights=str(dino_weights),
+        discriminator_init=discriminator_init_record,
         batch_size=batch_size,
         num_workers=num_workers,
         seed=seed,
@@ -1041,6 +1179,14 @@ def _run_training(
         "wandb_project": wandb_project,
         "generator_optimizer_moment_offload": "cpu_between_updates",
     }
+    if discriminator_init_record is not None:
+        compatibility.update(
+            {
+                "discriminator_init": discriminator_init_record,
+                "discriminator_init_digest": discriminator_init_digest,
+                "discriminator_init_metadata": discriminator_init_metadata,
+            }
+        )
     if resume_state is not None:
         try:
             validate_gan_training_state(
@@ -1123,6 +1269,8 @@ def _run_training(
         "trainable_discriminator_parameters": sum(
             p.numel() for p in discriminator_parameters
         ),
+        "discriminator_init_digest": discriminator_init_digest,
+        "discriminator_init_metadata": discriminator_init_metadata,
         "generator_optimizer_moment_offload": "cpu_between_updates",
     }
     logger = WandbLogger(
@@ -1152,8 +1300,19 @@ def _run_training(
         "generator_lr": str(generator_lr),
         "discriminator_backbone_lr": str(discriminator_backbone_lr),
         "discriminator_head_lr": str(discriminator_head_lr),
+        "unfrozen_dino_blocks": str(unfrozen_dino_blocks),
         "l2sp_weight": str(l2sp_weight),
     }
+    if discriminator_init_record is not None:
+        metadata.update(
+            {
+                "discriminator_init": discriminator_init_record,
+                "discriminator_init_digest": str(discriminator_init_digest),
+                "discriminator_init_format": discriminator_init_metadata.get(
+                    "format", "legacy-metadata-less"
+                ),
+            }
+        )
     generator_parameter_count = sum(p.numel() for p in generator_parameters)
     discriminator_parameter_count = sum(p.numel() for p in discriminator_parameters)
     echo(

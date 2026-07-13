@@ -205,6 +205,20 @@ uv run --extra train torchrun --standalone --nproc_per_node=6 \
   --output-dir runs/diffusiongan-pilot
 ```
 
+To start from a binary real/generated discriminator pretraining run, pass its
+trainable safetensors checkpoint with `--discriminator-init`. The loader
+strictly checks every trainable DINO tail, norm, head, and spectral-normalization
+buffer, and rejects checkpoints trained with a different unfrozen-block count:
+
+```bash
+uv run --extra train torchrun --standalone --nproc_per_node=6 \
+  scripts/train_gan.py \
+  --discriminator-init \
+    runs/dinov3-discriminator-pretrain/discriminator_pretrained.safetensors \
+  --train-steps 100 \
+  --output-dir runs/diffusiongan-pilot
+```
+
 Run one complete cached-dataset epoch after the pilot succeeds:
 
 ```bash
