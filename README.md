@@ -187,6 +187,11 @@ Training uses patch-balanced hinge losses, DiffAugment, discriminator TTUR,
 gradient clipping, a generator update every five discriminator updates, and
 normalized L2-SP against the starting SFT adapter.
 
+The default learning rates are `5e-5` for the generator LoRA, `5e-6` for the
+pretrained DINOv3 tail, and `2e-4` for the randomly initialized patch head. The
+head therefore adapts quickly while the pretrained representation moves more
+carefully; the discriminator still receives five updates per generator update.
+
 Every sample draws its own shifted-time terminal boundary. The first 17 calls
 of the 20-step trajectory are detached, and gradients recurse through the last
 three conditional CFG calls. The unconditional CFG branch remains detached.

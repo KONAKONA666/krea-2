@@ -343,8 +343,8 @@ class DinoPatchDiscriminator(nn.Module):
     def optimizer_param_groups(
         self,
         *,
-        backbone_lr: float = 1e-6,
-        head_lr: float = 1e-5,
+        backbone_lr: float = 5e-6,
+        head_lr: float = 2e-4,
         backbone_weight_decay: float = 0.0,
         head_weight_decay: float = 0.01,
     ) -> list[dict[str, Any]]:
@@ -573,14 +573,19 @@ def discriminator_hinge_loss(
     loss = real_loss + fake_loss
     real_score = _per_image_mean(real).mean()
     fake_score = _per_image_mean(fake).mean()
+    real_accuracy = _per_image_mean((real > 0).float()).mean()
+    fake_accuracy = _per_image_mean((fake < 0).float()).mean()
     metrics = {
         "d_loss": loss.detach(),
         "d_real_loss": real_loss.detach(),
         "d_fake_loss": fake_loss.detach(),
         "d_real_logit": real_score.detach(),
         "d_fake_logit": fake_score.detach(),
-        "d_real_accuracy": _per_image_mean((real > 0).float()).mean().detach(),
-        "d_fake_accuracy": _per_image_mean((fake < 0).float()).mean().detach(),
+        "d_real_accuracy": real_accuracy.detach(),
+        "d_fake_accuracy": fake_accuracy.detach(),
+        "d_balanced_accuracy": ((real_accuracy + fake_accuracy) * 0.5).detach(),
+        "d_logit_gap": (real_score - fake_score).detach(),
+        "d_logit_midpoint": ((real_score + fake_score) * 0.5).detach(),
         "d_real_margin": (real_score - 1.0).detach(),
         "d_fake_margin": (-fake_score - 1.0).detach(),
         "d_real_hinge_active": _per_image_mean((real < 1.0).float())

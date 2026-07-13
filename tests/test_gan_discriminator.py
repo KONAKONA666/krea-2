@@ -129,7 +129,7 @@ def test_dtype_freezing_eval_mode_and_optimizer_groups():
 
     groups = discriminator.optimizer_param_groups()
     assert [group["name"] for group in groups] == ["dino_tail", "patch_head"]
-    assert [group["lr"] for group in groups] == [1e-6, 1e-5]
+    assert [group["lr"] for group in groups] == [5e-6, 2e-4]
     assert [group["weight_decay"] for group in groups] == [0.0, 0.01]
     assert {id(parameter) for group in groups for parameter in group["params"]} == {
         id(parameter) for parameter in discriminator.discriminator_parameters()
@@ -185,6 +185,9 @@ def test_hinge_losses_and_metrics_are_patch_balanced_and_detached():
     torch.testing.assert_close(d_metrics["d_fake_loss"], torch.tensor(0.5))
     torch.testing.assert_close(d_metrics["d_real_accuracy"], torch.tensor(0.5))
     torch.testing.assert_close(d_metrics["d_fake_accuracy"], torch.tensor(0.5))
+    torch.testing.assert_close(d_metrics["d_balanced_accuracy"], torch.tensor(0.5))
+    torch.testing.assert_close(d_metrics["d_logit_gap"], torch.tensor(2.0))
+    torch.testing.assert_close(d_metrics["d_logit_midpoint"], torch.tensor(0.0))
     assert all(not value.requires_grad for value in d_metrics.values())
 
     g_loss, g_metrics = generator_hinge_loss(fake)

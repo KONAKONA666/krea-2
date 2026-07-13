@@ -87,9 +87,9 @@ class GANConfig:
     y2: float = 1.15
     mu: float | None = None
     generator_every: int = 5
-    generator_lr: float = 1e-6
-    discriminator_backbone_lr: float = 1e-6
-    discriminator_head_lr: float = 1e-5
+    generator_lr: float = 5e-5
+    discriminator_backbone_lr: float = 5e-6
+    discriminator_head_lr: float = 2e-4
     l2sp_weight: float = 0.1
     max_generator_grad_norm: float = 1.0
     max_discriminator_grad_norm: float = 1.0
@@ -640,11 +640,11 @@ def _validate_args(
 @click.option("--y2", type=float, default=1.15, show_default=True)
 @click.option("--mu", type=float, default=None)
 @click.option("--generator-every", type=int, default=5, show_default=True)
-@click.option("--generator-lr", type=float, default=1e-6, show_default=True)
+@click.option("--generator-lr", type=float, default=5e-5, show_default=True)
 @click.option(
-    "--discriminator-backbone-lr", type=float, default=1e-6, show_default=True
+    "--discriminator-backbone-lr", type=float, default=5e-6, show_default=True
 )
-@click.option("--discriminator-head-lr", type=float, default=1e-5, show_default=True)
+@click.option("--discriminator-head-lr", type=float, default=2e-4, show_default=True)
 @click.option("--l2sp-weight", type=float, default=0.1, show_default=True)
 @click.option("--max-generator-grad-norm", type=float, default=1.0, show_default=True)
 @click.option(
@@ -1150,6 +1150,8 @@ def _run_training(
         "draft_k": str(draft_k),
         "cfg": str(cfg),
         "generator_lr": str(generator_lr),
+        "discriminator_backbone_lr": str(discriminator_backbone_lr),
+        "discriminator_head_lr": str(discriminator_head_lr),
         "l2sp_weight": str(l2sp_weight),
     }
     generator_parameter_count = sum(p.numel() for p in generator_parameters)
