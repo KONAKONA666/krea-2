@@ -1,9 +1,9 @@
-"""Standalone DINOv3 patch-and-CLS pretraining on cached image pairs.
+"""Standalone DINOv3 patch-discriminator pretraining on cached image pairs.
 
 The cache contains matched ``decode(encode(real))`` and generated PNGs.  This
 trainer learns the discriminator before expensive online diffusion sampling:
-the spectral-normalized patch and CLS heads are warmed up first, then the final
-DINOv3 blocks and norm are fine-tuned with FP32 masters and BF16 computation.
+the spectral-normalized patch head is warmed up first, then the final DINOv3
+blocks and norm are fine-tuned with FP32 master weights and BF16 computation.
 """
 
 from __future__ import annotations
@@ -44,7 +44,7 @@ from krea2.training.gan_state import trainable_state_tensors
 PAIR_CACHE_FORMAT = "krea2-dino-pair-cache"
 PAIR_CACHE_VERSION = 1
 DISCRIMINATOR_CHECKPOINT_FORMAT = "krea2.dinov3_patch_discriminator"
-DISCRIMINATOR_CHECKPOINT_VERSION = 2
+DISCRIMINATOR_CHECKPOINT_VERSION = 1
 
 
 @dataclass(frozen=True)
@@ -73,16 +73,12 @@ class DiscriminatorPretrainConfig:
     unfrozen_dino_blocks: int = 1
     discriminator_backbone_lr: float = 5e-6
     discriminator_head_lr: float = 2e-4
-    global_loss_weight: float = 1.0
     max_grad_norm: float = 1.0
     validation_every: int = 25
     save_every: int = 75
     keep_checkpoints: int = 3
-    target_balanced_accuracy: float = 0.75
-    target_min_branch_balanced_accuracy: float = 0.70
+    target_balanced_accuracy: float = 0.70
     target_min_class_accuracy: float = 0.50
-    target_max_class_accuracy_gap: float = 0.05
-    target_consecutive_validations: int = 2
 
 
 def _manifest_source(path: str | Path) -> Path:
@@ -270,9 +266,8 @@ def _synchronize_head_buffers(discriminator: nn.Module, distributed) -> None:
 
     if not distributed.enabled:
         return
-    for head in (discriminator.head, discriminator.global_head):
-        for buffer in head.buffers():
-            dist.broadcast(buffer, src=0)
+    for buffer in discriminator.head.buffers():
+        dist.broadcast(buffer, src=0)
 
 
 def _require_finite(distributed, name: str, *values: Any) -> None:
@@ -306,7 +301,6 @@ def _checkpoint_metadata(
     manifest_sha256: str,
     dino_weights: Path,
     unfrozen_dino_blocks: int,
-    global_loss_weight: float,
     validation_metrics: dict[str, float] | None,
 ) -> dict[str, str]:
     metadata = {
@@ -317,7 +311,6 @@ def _checkpoint_metadata(
         "manifest_sha256": manifest_sha256,
         "dino_weights": str(dino_weights),
         "unfrozen_dino_blocks": str(unfrozen_dino_blocks),
-        "global_loss_weight": str(global_loss_weight),
     }
     if validation_metrics is not None:
         for name in (
@@ -326,23 +319,10 @@ def _checkpoint_metadata(
             "d_real_accuracy",
             "d_fake_accuracy",
             "d_logit_gap",
-            "d_global_balanced_accuracy",
-            "d_global_real_accuracy",
-            "d_global_fake_accuracy",
-            "d_global_logit_gap",
-            "d_combined_balanced_accuracy",
-            "d_combined_real_accuracy",
-            "d_combined_fake_accuracy",
-            "d_combined_logit_gap",
         ):
-            if name in validation_metrics:
-                metadata[f"validation_{name.removeprefix('d_')}"] = (
-                    f"{validation_metrics[name]:.9g}"
-                )
-        metadata["validation_combined_class_accuracy_gap"] = f"{abs(
-            validation_metrics['d_combined_real_accuracy']
-            - validation_metrics['d_combined_fake_accuracy']
-        ):.9g}"
+            metadata[f"validation_{name.removeprefix('d_')}"] = (
+                f"{validation_metrics[name]:.9g}"
+            )
     return metadata
 
 
@@ -397,7 +377,6 @@ def validate_discriminator(
     dataset: PairedImageDataset,
     distributed,
     num_workers: int,
-    global_loss_weight: float = 1.0,
 ) -> dict[str, float]:
     """Evaluate every held-out pair exactly once across all ranks."""
 
@@ -420,9 +399,6 @@ def validate_discriminator(
         discriminator_hinge_loss(
             torch.zeros(1, 1, 1, device=device),
             torch.zeros(1, 1, 1, device=device),
-            real_global_logits=torch.zeros(1, 1, device=device),
-            fake_global_logits=torch.zeros(1, 1, device=device),
-            global_weight=global_loss_weight,
         )[1]
     )
     sums = torch.zeros(len(metric_names), device=device, dtype=torch.float64)
@@ -431,19 +407,9 @@ def validate_discriminator(
     for batch in loader:
         real = batch["real"].to(device=device, non_blocking=True)
         fake = batch["fake"].to(device=device, non_blocking=True)
-        real_patch_logits, real_global_logits = discriminator(
-            real, augment=False, return_global=True
-        )
-        fake_patch_logits, fake_global_logits = discriminator(
-            fake, augment=False, return_global=True
-        )
-        loss, metrics = discriminator_hinge_loss(
-            real_patch_logits,
-            fake_patch_logits,
-            real_global_logits=real_global_logits,
-            fake_global_logits=fake_global_logits,
-            global_weight=global_loss_weight,
-        )
+        real_logits = discriminator(real, augment=False)
+        fake_logits = discriminator(fake, augment=False)
+        loss, metrics = discriminator_hinge_loss(real_logits, fake_logits)
         for value in (loss, *metrics.values()):
             locally_finite.bitwise_and_(
                 torch.isfinite(value).all().to(dtype=torch.int32)
@@ -479,16 +445,12 @@ def _validate_args(
     unfrozen_dino_blocks: int,
     backbone_lr: float,
     head_lr: float,
-    global_loss_weight: float,
     max_grad_norm: float,
     validation_every: int,
     save_every: int,
     keep_checkpoints: int,
     target_balanced_accuracy: float,
-    target_min_branch_balanced_accuracy: float,
     target_min_class_accuracy: float,
-    target_max_class_accuracy_gap: float,
-    target_consecutive_validations: int,
 ) -> None:
     if epochs <= 0:
         raise click.ClickException("--epochs must be positive")
@@ -498,15 +460,8 @@ def _validate_args(
         raise click.ClickException("DINOv3 H+ pretraining currently requires b=1/GPU")
     if unfrozen_dino_blocks < 0:
         raise click.ClickException("--unfrozen-dino-blocks must be non-negative")
-    if (
-        not math.isfinite(backbone_lr)
-        or not math.isfinite(head_lr)
-        or backbone_lr < 0
-        or head_lr <= 0
-    ):
+    if backbone_lr < 0 or head_lr <= 0:
         raise click.ClickException("discriminator learning rates must be non-negative")
-    if not math.isfinite(global_loss_weight) or global_loss_weight < 0:
-        raise click.ClickException("--global-loss-weight must be non-negative")
     if max_grad_norm < 0:
         raise click.ClickException("--max-grad-norm must be non-negative")
     if validation_every <= 0 or save_every <= 0:
@@ -517,23 +472,10 @@ def _validate_args(
         raise click.ClickException(
             "--target-balanced-accuracy must be in [0.5, 1.0]"
         )
-    if not 0.5 <= target_min_branch_balanced_accuracy <= target_balanced_accuracy:
-        raise click.ClickException(
-            "--target-min-branch-balanced-accuracy must be in "
-            "[0.5, target-balanced-accuracy]"
-        )
     if not 0.5 <= target_min_class_accuracy <= target_balanced_accuracy:
         raise click.ClickException(
             "--target-min-class-accuracy must be in "
             "[0.5, target-balanced-accuracy]"
-        )
-    if not 0.0 <= target_max_class_accuracy_gap <= 1.0:
-        raise click.ClickException(
-            "--target-max-class-accuracy-gap must be in [0, 1]"
-        )
-    if target_consecutive_validations <= 0:
-        raise click.ClickException(
-            "--target-consecutive-validations must be positive"
         )
 
 
@@ -542,42 +484,14 @@ def validation_target_reached(
     *,
     target_balanced_accuracy: float,
     target_min_class_accuracy: float,
-    target_max_class_accuracy_gap: float = 1.0,
-    target_min_branch_balanced_accuracy: float = 0.5,
 ) -> bool:
     """Require balanced, non-collapsed class accuracy before early stopping."""
 
-    prefix = "d_combined_" if "d_combined_balanced_accuracy" in metrics else "d_"
-    real_accuracy = metrics[f"{prefix}real_accuracy"]
-    fake_accuracy = metrics[f"{prefix}fake_accuracy"]
-    combined_healthy = (
-        metrics[f"{prefix}balanced_accuracy"] >= target_balanced_accuracy
-        and real_accuracy > target_min_class_accuracy
-        and fake_accuracy > target_min_class_accuracy
-        and metrics[f"{prefix}logit_gap"] > 0.0
-        and abs(real_accuracy - fake_accuracy) <= target_max_class_accuracy_gap
-    )
-    if "d_global_logit_gap" not in metrics:
-        return combined_healthy
     return (
-        combined_healthy
-        and metrics["d_balanced_accuracy"]
-        >= target_min_branch_balanced_accuracy
-        and metrics["d_global_balanced_accuracy"]
-        >= target_min_branch_balanced_accuracy
+        metrics["d_balanced_accuracy"] >= target_balanced_accuracy
         and metrics["d_real_accuracy"] > target_min_class_accuracy
         and metrics["d_fake_accuracy"] > target_min_class_accuracy
-        and metrics["d_global_real_accuracy"] > target_min_class_accuracy
-        and metrics["d_global_fake_accuracy"] > target_min_class_accuracy
-        and abs(metrics["d_real_accuracy"] - metrics["d_fake_accuracy"])
-        <= target_max_class_accuracy_gap
-        and abs(
-            metrics["d_global_real_accuracy"]
-            - metrics["d_global_fake_accuracy"]
-        )
-        <= target_max_class_accuracy_gap
         and metrics["d_logit_gap"] > 0.0
-        and metrics["d_global_logit_gap"] > 0.0
     )
 
 
@@ -617,28 +531,15 @@ def validation_target_reached(
     "--discriminator-backbone-lr", type=float, default=5e-6, show_default=True
 )
 @click.option("--discriminator-head-lr", type=float, default=2e-4, show_default=True)
-@click.option("--global-loss-weight", type=float, default=1.0, show_default=True)
 @click.option("--max-grad-norm", type=float, default=1.0, show_default=True)
 @click.option("--validation-every", type=int, default=25, show_default=True)
 @click.option("--save-every", type=int, default=75, show_default=True)
 @click.option("--keep-checkpoints", type=int, default=3, show_default=True)
 @click.option(
-    "--target-balanced-accuracy", type=float, default=0.75, show_default=True
-)
-@click.option(
-    "--target-min-branch-balanced-accuracy",
-    type=float,
-    default=0.70,
-    show_default=True,
+    "--target-balanced-accuracy", type=float, default=0.70, show_default=True
 )
 @click.option(
     "--target-min-class-accuracy", type=float, default=0.50, show_default=True
-)
-@click.option(
-    "--target-max-class-accuracy-gap", type=float, default=0.05, show_default=True
-)
-@click.option(
-    "--target-consecutive-validations", type=int, default=2, show_default=True
 )
 @click.option("--log-every", type=int, default=1, show_default=True)
 @click.option(
@@ -664,16 +565,12 @@ def main(
     unfrozen_dino_blocks,
     discriminator_backbone_lr,
     discriminator_head_lr,
-    global_loss_weight,
     max_grad_norm,
     validation_every,
     save_every,
     keep_checkpoints,
     target_balanced_accuracy,
-    target_min_branch_balanced_accuracy,
     target_min_class_accuracy,
-    target_max_class_accuracy_gap,
-    target_consecutive_validations,
     log_every,
     wandb_mode,
     wandb_project,
@@ -688,18 +585,12 @@ def main(
         unfrozen_dino_blocks=unfrozen_dino_blocks,
         backbone_lr=discriminator_backbone_lr,
         head_lr=discriminator_head_lr,
-        global_loss_weight=global_loss_weight,
         max_grad_norm=max_grad_norm,
         validation_every=validation_every,
         save_every=save_every,
         keep_checkpoints=keep_checkpoints,
         target_balanced_accuracy=target_balanced_accuracy,
-        target_min_branch_balanced_accuracy=(
-            target_min_branch_balanced_accuracy
-        ),
         target_min_class_accuracy=target_min_class_accuracy,
-        target_max_class_accuracy_gap=target_max_class_accuracy_gap,
-        target_consecutive_validations=target_consecutive_validations,
     )
     output_dir = Path(output_dir).expanduser().resolve()
     dino_repo = Path(dino_repo).expanduser().resolve()
@@ -725,18 +616,12 @@ def main(
             unfrozen_dino_blocks=unfrozen_dino_blocks,
             discriminator_backbone_lr=discriminator_backbone_lr,
             discriminator_head_lr=discriminator_head_lr,
-            global_loss_weight=global_loss_weight,
             max_grad_norm=max_grad_norm,
             validation_every=validation_every,
             save_every=save_every,
             keep_checkpoints=keep_checkpoints,
             target_balanced_accuracy=target_balanced_accuracy,
-            target_min_branch_balanced_accuracy=(
-                target_min_branch_balanced_accuracy
-            ),
             target_min_class_accuracy=target_min_class_accuracy,
-            target_max_class_accuracy_gap=target_max_class_accuracy_gap,
-            target_consecutive_validations=target_consecutive_validations,
             log_every=log_every,
             wandb_mode=wandb_mode,
             wandb_project=wandb_project,
@@ -762,16 +647,12 @@ def _run_training(
     unfrozen_dino_blocks: int,
     discriminator_backbone_lr: float,
     discriminator_head_lr: float,
-    global_loss_weight: float,
     max_grad_norm: float,
     validation_every: int,
     save_every: int,
     keep_checkpoints: int,
     target_balanced_accuracy: float,
-    target_min_branch_balanced_accuracy: float,
     target_min_class_accuracy: float,
-    target_max_class_accuracy_gap: float,
-    target_consecutive_validations: int,
     log_every: int,
     wandb_mode: str,
     wandb_project: str,
@@ -862,18 +743,12 @@ def _run_training(
         unfrozen_dino_blocks=unfrozen_dino_blocks,
         discriminator_backbone_lr=discriminator_backbone_lr,
         discriminator_head_lr=discriminator_head_lr,
-        global_loss_weight=global_loss_weight,
         max_grad_norm=max_grad_norm,
         validation_every=validation_every,
         save_every=save_every,
         keep_checkpoints=keep_checkpoints,
         target_balanced_accuracy=target_balanced_accuracy,
-        target_min_branch_balanced_accuracy=(
-            target_min_branch_balanced_accuracy
-        ),
         target_min_class_accuracy=target_min_class_accuracy,
-        target_max_class_accuracy_gap=target_max_class_accuracy_gap,
-        target_consecutive_validations=target_consecutive_validations,
     )
     logger = WandbLogger(
         rank=distributed.rank,
@@ -902,7 +777,7 @@ def _run_training(
         env_file=env_file,
         name=output_dir.name,
         output_dir=output_dir,
-        tags=["krea2", "dinov3", "patchgan", "cls", "discriminator-pretrain"],
+        tags=["krea2", "dinov3", "patchgan", "discriminator-pretrain"],
     )
 
     best_score = -math.inf
@@ -915,25 +790,15 @@ def _run_training(
             dataset=validation_dataset,
             distributed=distributed,
             num_workers=num_workers,
-            global_loss_weight=global_loss_weight,
         )
         if distributed.is_main:
             minimum_class_accuracy = min(
-                metrics["d_combined_real_accuracy"],
-                metrics["d_combined_fake_accuracy"],
-            )
-            class_accuracy_gap = abs(
-                metrics["d_combined_real_accuracy"]
-                - metrics["d_combined_fake_accuracy"]
+                metrics["d_real_accuracy"], metrics["d_fake_accuracy"]
             )
             healthy_target = validation_target_reached(
                 metrics,
                 target_balanced_accuracy=target_balanced_accuracy,
                 target_min_class_accuracy=target_min_class_accuracy,
-                target_max_class_accuracy_gap=target_max_class_accuracy_gap,
-                target_min_branch_balanced_accuracy=(
-                    target_min_branch_balanced_accuracy
-                ),
             )
             logger.log_scalars(
                 {
@@ -945,19 +810,16 @@ def _run_training(
                     "pretrain/validation/min_class_accuracy": (
                         minimum_class_accuracy
                     ),
-                    "pretrain/validation/class_accuracy_gap": class_accuracy_gap,
                     "pretrain/validation/healthy_target": float(healthy_target),
                 },
                 step=step,
             )
             echo(
                 f"validation step={step} loss={metrics['d_loss']:.4f} "
-                f"combined_acc={metrics['d_combined_balanced_accuracy']:.3f} "
-                f"real/fake={metrics['d_combined_real_accuracy']:.3f}/"
-                f"{metrics['d_combined_fake_accuracy']:.3f} "
-                f"class_gap={class_accuracy_gap:.3f} "
-                f"patch/global={metrics['d_balanced_accuracy']:.3f}/"
-                f"{metrics['d_global_balanced_accuracy']:.3f}"
+                f"balanced_acc={metrics['d_balanced_accuracy']:.3f} "
+                f"real_acc={metrics['d_real_accuracy']:.3f} "
+                f"fake_acc={metrics['d_fake_accuracy']:.3f} "
+                f"gap={metrics['d_logit_gap']:.4f}"
             )
         distributed.barrier()
         return metrics
@@ -973,7 +835,6 @@ def _run_training(
                     manifest_sha256=manifest_digest,
                     dino_weights=dino_weights,
                     unfrozen_dino_blocks=unfrozen_dino_blocks,
-                    global_loss_weight=global_loss_weight,
                     validation_metrics=last_validation,
                 ),
             )
@@ -985,7 +846,6 @@ def _run_training(
         torch.cuda.reset_peak_memory_stats(device)
         step = 0
         target_reached = False
-        target_streak = 0
         tail_enabled = head_only_steps == 0
         for epoch_index in range(epochs):
             epoch = epoch_index + 1
@@ -1015,68 +875,28 @@ def _run_training(
                 optimizer.zero_grad(set_to_none=True)
                 sync_context = discriminator_ddp.no_sync()
                 with sync_context:
-                    real_patch_logits, real_global_logits = discriminator_ddp(
-                        real,
-                        augment=True,
-                        generator=augment_generator,
-                        return_global=True,
+                    real_logits = discriminator_ddp(
+                        real, augment=True, generator=augment_generator
                     )
-                    real_patch_hinge = (
-                        F.relu(1.0 - real_patch_logits.float())
-                        .flatten(1)
-                        .mean(1)
-                        .mean()
-                    )
-                    real_global_hinge = F.relu(
-                        1.0 - real_global_logits.float()
-                    ).mean()
                     real_hinge = (
-                        real_patch_hinge
-                        + global_loss_weight * real_global_hinge
-                    ) / (1.0 + global_loss_weight)
+                        F.relu(1.0 - real_logits.float()).flatten(1).mean(1).mean()
+                    )
                     _require_finite(
-                        distributed,
-                        "real forward",
-                        real_patch_logits,
-                        real_global_logits,
-                        real_hinge,
+                        distributed, "real forward", real_logits, real_hinge
                     )
                     real_hinge.backward()
-                detached_real_patch = real_patch_logits.detach()
-                detached_real_global = real_global_logits.detach()
-                del real_patch_logits, real_global_logits
-                del real_patch_hinge, real_global_hinge, real_hinge
-                fake_patch_logits, fake_global_logits = discriminator_ddp(
-                    fake,
-                    augment=True,
-                    generator=augment_generator,
-                    return_global=True,
+                detached_real = real_logits.detach()
+                del real_logits, real_hinge
+                fake_logits = discriminator_ddp(
+                    fake, augment=True, generator=augment_generator
                 )
-                fake_patch_hinge = (
-                    F.relu(1.0 + fake_patch_logits.float())
-                    .flatten(1)
-                    .mean(1)
-                    .mean()
-                )
-                fake_global_hinge = F.relu(
-                    1.0 + fake_global_logits.float()
-                ).mean()
                 fake_hinge = (
-                    fake_patch_hinge
-                    + global_loss_weight * fake_global_hinge
-                ) / (1.0 + global_loss_weight)
-                _require_finite(
-                    distributed,
-                    "fake forward",
-                    fake_patch_logits,
-                    fake_global_logits,
-                    fake_hinge,
+                    F.relu(1.0 + fake_logits.float()).flatten(1).mean(1).mean()
                 )
+                _require_finite(distributed, "fake forward", fake_logits, fake_hinge)
                 fake_hinge.backward()
-                detached_fake_patch = fake_patch_logits.detach()
-                detached_fake_global = fake_global_logits.detach()
-                del fake_patch_logits, fake_global_logits
-                del fake_patch_hinge, fake_global_hinge, fake_hinge
+                detached_fake = fake_logits.detach()
+                del fake_logits, fake_hinge
 
                 if not tail_enabled:
                     for parameter in tail_parameters:
@@ -1089,14 +909,9 @@ def _run_training(
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
                 _, train_metrics = discriminator_hinge_loss(
-                    detached_real_patch,
-                    detached_fake_patch,
-                    real_global_logits=detached_real_global,
-                    fake_global_logits=detached_fake_global,
-                    global_weight=global_loss_weight,
+                    detached_real, detached_fake
                 )
-                del detached_real_patch, detached_fake_patch
-                del detached_real_global, detached_fake_global
+                del detached_real, detached_fake
                 torch.cuda.synchronize(device)
                 seconds = time.perf_counter() - started
 
@@ -1141,32 +956,20 @@ def _run_training(
                         echo(
                             f"step={step}/{total_steps} epoch={epoch}/{epochs} "
                             f"loss={reduced['pretrain/train/d_loss']:.4f} "
-                            f"combined_acc="
-                            f"{reduced['pretrain/train/'
-                            'd_combined_balanced_accuracy']:.3f} "
-                            f"patch/global="
-                            f"{reduced['pretrain/train/d_balanced_accuracy']:.3f}/"
-                            f"{reduced['pretrain/train/'
-                            'd_global_balanced_accuracy']:.3f} "
+                            f"balanced_acc="
+                            f"{reduced['pretrain/train/d_balanced_accuracy']:.3f} "
                             f"grad={reduced['pretrain/grad_norm']:.3f} "
                             f"seconds={seconds:.2f}"
                         )
 
                 if step % validation_every == 0:
                     last_validation = validate_and_log(step, epoch)
-                    accuracy = last_validation["d_combined_balanced_accuracy"]
+                    accuracy = last_validation["d_balanced_accuracy"]
                     selection_score = min(
-                        last_validation["d_combined_real_accuracy"],
-                        last_validation["d_combined_fake_accuracy"],
+                        last_validation["d_real_accuracy"],
+                        last_validation["d_fake_accuracy"],
                     )
-                    selection_score -= abs(
-                        last_validation["d_combined_real_accuracy"]
-                        - last_validation["d_combined_fake_accuracy"]
-                    )
-                    if (
-                        last_validation["d_logit_gap"] <= 0
-                        or last_validation["d_global_logit_gap"] <= 0
-                    ):
+                    if last_validation["d_logit_gap"] <= 0:
                         selection_score -= 1.0
                     if selection_score > best_score:
                         best_score = selection_score
@@ -1176,32 +979,11 @@ def _run_training(
                             step,
                             epoch,
                         )
-                    healthy_validation = validation_target_reached(
+                    if validation_target_reached(
                         last_validation,
                         target_balanced_accuracy=target_balanced_accuracy,
                         target_min_class_accuracy=target_min_class_accuracy,
-                        target_max_class_accuracy_gap=(
-                            target_max_class_accuracy_gap
-                        ),
-                        target_min_branch_balanced_accuracy=(
-                            target_min_branch_balanced_accuracy
-                        ),
-                    )
-                    if healthy_validation and tail_enabled:
-                        target_streak += 1
-                    else:
-                        target_streak = 0
-                    if distributed.is_main:
-                        logger.log_scalars(
-                            {
-                                "pretrain/validation/target_streak": target_streak,
-                                "pretrain/validation/target_streak_required": (
-                                    target_consecutive_validations
-                                ),
-                            },
-                            step=step,
-                        )
-                    if target_streak >= target_consecutive_validations:
+                    ) and tail_enabled:
                         checkpoint(
                             output_dir / "discriminator_pretrained_target.safetensors",
                             step,
@@ -1211,8 +993,7 @@ def _run_training(
                         if distributed.is_main:
                             echo(
                                 f"healthy validation target reached at step={step}; "
-                                f"held for {target_streak} validations; stopping "
-                                "before small-data overfit"
+                                "stopping before small-data overfit"
                             )
                 if step % save_every == 0:
                     numbered = output_dir / (
@@ -1236,19 +1017,12 @@ def _run_training(
         completed_epoch = epoch
         if not target_reached and completed_step % validation_every:
             last_validation = validate_and_log(completed_step, completed_epoch)
-            accuracy = last_validation["d_combined_balanced_accuracy"]
+            accuracy = last_validation["d_balanced_accuracy"]
             selection_score = min(
-                last_validation["d_combined_real_accuracy"],
-                last_validation["d_combined_fake_accuracy"],
+                last_validation["d_real_accuracy"],
+                last_validation["d_fake_accuracy"],
             )
-            selection_score -= abs(
-                last_validation["d_combined_real_accuracy"]
-                - last_validation["d_combined_fake_accuracy"]
-            )
-            if (
-                last_validation["d_logit_gap"] <= 0
-                or last_validation["d_global_logit_gap"] <= 0
-            ):
+            if last_validation["d_logit_gap"] <= 0:
                 selection_score -= 1.0
             if selection_score > best_score:
                 best_score = selection_score

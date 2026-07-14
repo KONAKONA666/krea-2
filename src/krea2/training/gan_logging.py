@@ -159,19 +159,15 @@ class WandbLogger:
         step: int,
         key: str = "validation/images",
     ) -> None:
-        """Log a non-empty fixed distributed validation set as a table."""
+        """Log the fixed six-image distributed validation set as a table."""
         if self._run is None:
             return
-        count = len(images)
-        if count == 0 or len(prompts) != count or len(seeds) != count:
-            raise ValueError(
-                "validation images, prompts, and seeds must have the same "
-                "non-zero length"
-            )
+        if len(images) != 6 or len(prompts) != 6 or len(seeds) != 6:
+            raise ValueError("validation logging requires exactly six images")
         if ranks is None:
-            ranks = tuple(range(count))
-        if len(ranks) != count:
-            raise ValueError("validation ranks must match the image count")
+            ranks = tuple(range(6))
+        if len(ranks) != 6:
+            raise ValueError("validation logging requires exactly six ranks")
         rows = []
         validation_rows = zip(images, prompts, seeds, ranks, strict=True)
         for image, prompt, seed, rank in validation_rows:
