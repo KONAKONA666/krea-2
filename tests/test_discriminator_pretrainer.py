@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 
+import click
 import pytest
 import torch
+from click.testing import CliRunner
 from PIL import Image
 from safetensors import safe_open
 from safetensors.torch import load_file
@@ -15,10 +17,14 @@ from krea2.training.discriminator_pretrainer import (
     DISCRIMINATOR_CHECKPOINT_FORMAT,
     PairedImageDataset,
     _synchronize_head_buffers,
+    _validate_args,
     load_pair_manifest,
     rotate_numbered_checkpoints,
     save_discriminator_checkpoint,
     validation_target_reached,
+)
+from krea2.training.discriminator_pretrainer import (
+    main as pretrain_main,
 )
 from krea2.training.gan_state import load_trainable_state_tensors
 
@@ -173,6 +179,73 @@ def test_validation_target_rejects_class_collapse(metrics, expected):
         )
         is expected
     )
+
+
+def test_validation_target_can_require_similar_class_accuracies():
+    metrics = {
+        "d_balanced_accuracy": 0.72,
+        "d_real_accuracy": 0.83,
+        "d_fake_accuracy": 0.61,
+        "d_logit_gap": 0.3,
+    }
+
+    assert validation_target_reached(
+        metrics,
+        target_balanced_accuracy=0.70,
+        target_min_class_accuracy=0.60,
+    )
+    assert not validation_target_reached(
+        metrics,
+        target_balanced_accuracy=0.70,
+        target_min_class_accuracy=0.60,
+        target_max_class_accuracy_gap=0.15,
+    )
+
+
+def test_validation_target_accepts_class_accuracy_gap_boundary():
+    metrics = {
+        "d_balanced_accuracy": 0.75,
+        "d_real_accuracy": 0.8125,
+        "d_fake_accuracy": 0.6875,
+        "d_logit_gap": 0.3,
+    }
+
+    assert validation_target_reached(
+        metrics,
+        target_balanced_accuracy=0.70,
+        target_min_class_accuracy=0.60,
+        target_max_class_accuracy_gap=0.125,
+    )
+
+
+def test_pretrainer_help_documents_optional_class_accuracy_gap_cap():
+    result = CliRunner().invoke(pretrain_main, ["--help"])
+
+    assert result.exit_code == 0
+    assert "--target-max-class-accuracy-gap FLOAT" in result.output
+    assert "legacy no-cap behavior" in result.output
+
+
+@pytest.mark.parametrize("value", [-0.01, 1.01, float("nan")])
+def test_pretrainer_rejects_invalid_class_accuracy_gap_cap(value):
+    with pytest.raises(
+        click.ClickException, match="target-max-class-accuracy-gap"
+    ):
+        _validate_args(
+            epochs=10,
+            head_only_epochs=1,
+            batch_size=1,
+            unfrozen_dino_blocks=1,
+            backbone_lr=5e-6,
+            head_lr=2e-4,
+            max_grad_norm=1.0,
+            validation_every=25,
+            save_every=75,
+            keep_checkpoints=3,
+            target_balanced_accuracy=0.70,
+            target_min_class_accuracy=0.50,
+            target_max_class_accuracy_gap=value,
+        )
 
 
 def test_numbered_checkpoint_rotation_deletes_oldest(tmp_path):

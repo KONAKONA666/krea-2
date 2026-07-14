@@ -79,6 +79,7 @@ class DiscriminatorPretrainConfig:
     keep_checkpoints: int = 3
     target_balanced_accuracy: float = 0.70
     target_min_class_accuracy: float = 0.50
+    target_max_class_accuracy_gap: float = 1.0
 
 
 def _manifest_source(path: str | Path) -> Path:
@@ -451,6 +452,7 @@ def _validate_args(
     keep_checkpoints: int,
     target_balanced_accuracy: float,
     target_min_class_accuracy: float,
+    target_max_class_accuracy_gap: float,
 ) -> None:
     if epochs <= 0:
         raise click.ClickException("--epochs must be positive")
@@ -477,6 +479,10 @@ def _validate_args(
             "--target-min-class-accuracy must be in "
             "[0.5, target-balanced-accuracy]"
         )
+    if not 0.0 <= target_max_class_accuracy_gap <= 1.0:
+        raise click.ClickException(
+            "--target-max-class-accuracy-gap must be in [0.0, 1.0]"
+        )
 
 
 def validation_target_reached(
@@ -484,13 +490,16 @@ def validation_target_reached(
     *,
     target_balanced_accuracy: float,
     target_min_class_accuracy: float,
+    target_max_class_accuracy_gap: float = 1.0,
 ) -> bool:
     """Require balanced, non-collapsed class accuracy before early stopping."""
 
+    class_accuracy_gap = abs(metrics["d_real_accuracy"] - metrics["d_fake_accuracy"])
     return (
         metrics["d_balanced_accuracy"] >= target_balanced_accuracy
         and metrics["d_real_accuracy"] > target_min_class_accuracy
         and metrics["d_fake_accuracy"] > target_min_class_accuracy
+        and class_accuracy_gap <= target_max_class_accuracy_gap
         and metrics["d_logit_gap"] > 0.0
     )
 
@@ -541,6 +550,16 @@ def validation_target_reached(
 @click.option(
     "--target-min-class-accuracy", type=float, default=0.50, show_default=True
 )
+@click.option(
+    "--target-max-class-accuracy-gap",
+    type=float,
+    default=1.0,
+    show_default=True,
+    help=(
+        "Maximum absolute validation real/fake accuracy gap allowed for early "
+        "stopping; 1.0 preserves the legacy no-cap behavior."
+    ),
+)
 @click.option("--log-every", type=int, default=1, show_default=True)
 @click.option(
     "--wandb-mode",
@@ -571,6 +590,7 @@ def main(
     keep_checkpoints,
     target_balanced_accuracy,
     target_min_class_accuracy,
+    target_max_class_accuracy_gap,
     log_every,
     wandb_mode,
     wandb_project,
@@ -591,6 +611,7 @@ def main(
         keep_checkpoints=keep_checkpoints,
         target_balanced_accuracy=target_balanced_accuracy,
         target_min_class_accuracy=target_min_class_accuracy,
+        target_max_class_accuracy_gap=target_max_class_accuracy_gap,
     )
     output_dir = Path(output_dir).expanduser().resolve()
     dino_repo = Path(dino_repo).expanduser().resolve()
@@ -622,6 +643,7 @@ def main(
             keep_checkpoints=keep_checkpoints,
             target_balanced_accuracy=target_balanced_accuracy,
             target_min_class_accuracy=target_min_class_accuracy,
+            target_max_class_accuracy_gap=target_max_class_accuracy_gap,
             log_every=log_every,
             wandb_mode=wandb_mode,
             wandb_project=wandb_project,
@@ -653,6 +675,7 @@ def _run_training(
     keep_checkpoints: int,
     target_balanced_accuracy: float,
     target_min_class_accuracy: float,
+    target_max_class_accuracy_gap: float,
     log_every: int,
     wandb_mode: str,
     wandb_project: str,
@@ -749,6 +772,7 @@ def _run_training(
         keep_checkpoints=keep_checkpoints,
         target_balanced_accuracy=target_balanced_accuracy,
         target_min_class_accuracy=target_min_class_accuracy,
+        target_max_class_accuracy_gap=target_max_class_accuracy_gap,
     )
     logger = WandbLogger(
         rank=distributed.rank,
@@ -795,10 +819,14 @@ def _run_training(
             minimum_class_accuracy = min(
                 metrics["d_real_accuracy"], metrics["d_fake_accuracy"]
             )
+            class_accuracy_gap = abs(
+                metrics["d_real_accuracy"] - metrics["d_fake_accuracy"]
+            )
             healthy_target = validation_target_reached(
                 metrics,
                 target_balanced_accuracy=target_balanced_accuracy,
                 target_min_class_accuracy=target_min_class_accuracy,
+                target_max_class_accuracy_gap=target_max_class_accuracy_gap,
             )
             logger.log_scalars(
                 {
@@ -810,6 +838,7 @@ def _run_training(
                     "pretrain/validation/min_class_accuracy": (
                         minimum_class_accuracy
                     ),
+                    "pretrain/validation/class_accuracy_gap": class_accuracy_gap,
                     "pretrain/validation/healthy_target": float(healthy_target),
                 },
                 step=step,
@@ -819,6 +848,7 @@ def _run_training(
                 f"balanced_acc={metrics['d_balanced_accuracy']:.3f} "
                 f"real_acc={metrics['d_real_accuracy']:.3f} "
                 f"fake_acc={metrics['d_fake_accuracy']:.3f} "
+                f"class_acc_gap={class_accuracy_gap:.3f} "
                 f"gap={metrics['d_logit_gap']:.4f}"
             )
         distributed.barrier()
@@ -983,6 +1013,9 @@ def _run_training(
                         last_validation,
                         target_balanced_accuracy=target_balanced_accuracy,
                         target_min_class_accuracy=target_min_class_accuracy,
+                        target_max_class_accuracy_gap=(
+                            target_max_class_accuracy_gap
+                        ),
                     ) and tail_enabled:
                         checkpoint(
                             output_dir / "discriminator_pretrained_target.safetensors",
