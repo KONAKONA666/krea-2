@@ -155,8 +155,72 @@ def test_cli_documents_twenty_step_defaults():
     assert result.exit_code == 0
     assert "--steps INTEGER" in result.output
     assert "--discriminator-init FILE" in result.output
+    assert "--dataset-format [image-prompt|cc12m-realistic]" in result.output
+    assert "--caption-column TEXT" in result.output
+    assert "[default: cc12m-realistic]" in result.output
     assert "[default: 20]" in result.output
     assert Path("scripts/train_gan.py").is_file()
+
+
+def test_cli_forwards_source_csv_schema_with_legacy_defaults(tmp_path, monkeypatch):
+    raw_checkpoint = tmp_path / "raw.safetensors"
+    base_lora = tmp_path / "base_lora.safetensors"
+    csv_path = tmp_path / "labels.csv"
+    dino_weights = tmp_path / "dino.pth"
+    cache_dir = tmp_path / "cache"
+    dino_repo = tmp_path / "dinov3"
+    for path in (raw_checkpoint, base_lora, csv_path, dino_weights):
+        path.write_bytes(b"test")
+    cache_dir.mkdir()
+    dino_repo.mkdir()
+
+    captured = []
+    monkeypatch.setattr(
+        "krea2.training.gan_trainer.initialize_distributed",
+        lambda: SimpleNamespace(is_main=True),
+    )
+    monkeypatch.setattr("krea2.training.gan_trainer.destroy_distributed", lambda: None)
+    monkeypatch.setattr(
+        "krea2.training.gan_trainer._run_training",
+        lambda **kwargs: captured.append(kwargs),
+    )
+    common = [
+        "--raw-checkpoint",
+        str(raw_checkpoint),
+        "--base-lora",
+        str(base_lora),
+        "--cache-dir",
+        str(cache_dir),
+        "--csv-path",
+        str(csv_path),
+        "--dino-repo",
+        str(dino_repo),
+        "--dino-weights",
+        str(dino_weights),
+        "--output-dir",
+        str(tmp_path / "output"),
+        "--train-steps",
+        "1",
+    ]
+
+    legacy = CliRunner().invoke(main, common)
+    pexels = CliRunner().invoke(
+        main,
+        common
+        + [
+            "--dataset-format",
+            "image-prompt",
+            "--caption-column",
+            "prompt",
+        ],
+    )
+
+    assert legacy.exit_code == 0, legacy.output
+    assert pexels.exit_code == 0, pexels.output
+    assert captured[0]["dataset_format"] == "cc12m-realistic"
+    assert captured[0]["caption_column"] is None
+    assert captured[1]["dataset_format"] == "image-prompt"
+    assert captured[1]["caption_column"] == "prompt"
 
 
 def test_pretrained_discriminator_init_strictly_restores_trainable_subset(tmp_path):

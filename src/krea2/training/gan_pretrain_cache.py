@@ -20,7 +20,12 @@ import torch
 from PIL import Image
 from torchvision.transforms import functional as TF
 
-from krea2.training.data import CC12M_ASPECT_BUCKETS, ImagePromptDataset
+from krea2.training.data import (
+    CC12M_ASPECT_BUCKETS,
+    CC12M_DEFAULT_CAPTION_COLUMN,
+    DATASET_FORMATS,
+    ImagePromptDataset,
+)
 from krea2.training.disk_cache import DiskCachedSFTDataset, write_json_atomic
 from krea2.training.distributed import destroy_distributed, initialize_distributed
 from krea2.training.gan_sampling import gan_sample_images
@@ -227,6 +232,20 @@ def _schedule_record(sample) -> dict:
 )
 @click.option("--csv", "csv_path", default="~/cc12m/photography.csv", show_default=True)
 @click.option(
+    "--dataset-format",
+    type=click.Choice(DATASET_FORMATS),
+    default="cc12m-realistic",
+    show_default=True,
+)
+@click.option(
+    "--caption-column",
+    default=None,
+    help=(
+        "Caption column for cc12m-realistic CSVs; image-prompt always uses "
+        "the prompt column."
+    ),
+)
+@click.option(
     "--output-dir",
     default="~/cc12m/dinov3_gan_pairs_500",
     show_default=True,
@@ -251,6 +270,8 @@ def main(
     base_lora,
     cache_dir,
     csv_path,
+    dataset_format,
+    caption_column,
     output_dir,
     selection_seed,
     image_seed,
@@ -287,6 +308,8 @@ def main(
             base_lora=paths["base LoRA"],
             cache_dir=paths["SFT cache"],
             csv_path=paths["source CSV"],
+            dataset_format=dataset_format,
+            caption_column=caption_column,
             output_dir=output_dir,
             selection_seed=selection_seed,
             image_seed=image_seed,
@@ -310,6 +333,8 @@ def _run(
     base_lora: Path,
     cache_dir: Path,
     csv_path: Path,
+    dataset_format: str,
+    caption_column: str | None,
     output_dir: Path,
     selection_seed: int,
     image_seed: int,
@@ -336,10 +361,27 @@ def _run(
     dataset = DiskCachedSFTDataset(cache_dir)
     source_dataset = ImagePromptDataset(
         csv_path,
-        dataset_format="cc12m-realistic",
-        caption_column="caption_llava_short",
+        dataset_format=dataset_format,
+        caption_column=caption_column,
         aspect_buckets=CC12M_ASPECT_BUCKETS,
     )
+    cache_config = dataset.manifest.get("config", {})
+    cached_dataset_format = cache_config.get("dataset_format")
+    cached_caption_column = cache_config.get("caption_column")
+    if cached_dataset_format is not None and (
+        cached_dataset_format != source_dataset.dataset_format
+    ):
+        raise click.ClickException(
+            "the source CSV dataset format does not match the SFT cache "
+            f"({source_dataset.dataset_format!r} != {cached_dataset_format!r})"
+        )
+    if cached_caption_column is not None and (
+        cached_caption_column != source_dataset.caption_column
+    ):
+        raise click.ClickException(
+            "the source CSV caption column does not match the SFT cache "
+            f"({source_dataset.caption_column!r} != {cached_caption_column!r})"
+        )
     if len(dataset) != len(source_dataset):
         raise click.ClickException("source CSV and SFT cache row counts differ")
     indices = deterministic_pair_indices(
@@ -378,6 +420,18 @@ def _run(
         "image_encoding": "lossless-png-rgb8",
         "aspect_policy": "source-closest-krea2-native-bucket",
     }
+    if (
+        source_dataset.dataset_format != "cc12m-realistic"
+        or source_dataset.caption_column != CC12M_DEFAULT_CAPTION_COLUMN
+    ):
+        # The legacy default deliberately retains its original digest so an
+        # interrupted CC12M cache can still resume without regenerating pairs.
+        config.update(
+            {
+                "dataset_format": source_dataset.dataset_format,
+                "caption_column": source_dataset.caption_column,
+            }
+        )
     config_digest = _json_digest(config)
     index_to_shard = _source_index_to_shard(dataset)
     assignments = assign_pairs_by_shard(

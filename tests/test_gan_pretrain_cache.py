@@ -1,8 +1,10 @@
 """Tests for the resumable paired DINO pretraining cache."""
 
 import json
+from types import SimpleNamespace
 
 import pytest
+from click.testing import CliRunner
 
 from krea2.training.gan_pretrain_cache import (
     CACHE_FORMAT,
@@ -11,6 +13,7 @@ from krea2.training.gan_pretrain_cache import (
     VALIDATION_COUNT,
     assign_pairs_by_shard,
     deterministic_pair_indices,
+    main,
     split_for_pair,
     write_pair_manifests,
 )
@@ -51,7 +54,12 @@ def test_shard_assignment_balances_without_splitting_shards():
 
 
 def test_manifest_contains_streaming_jsonl_and_fingerprint(tmp_path):
-    config = {"sampling": {"steps": 20}, "selection": {"seed": 7}}
+    config = {
+        "sampling": {"steps": 20},
+        "selection": {"seed": 7},
+        "dataset_format": "image-prompt",
+        "caption_column": "prompt",
+    }
     records = [
         {
             "pair_id": pair_id,
@@ -71,5 +79,61 @@ def test_manifest_contains_streaming_jsonl_and_fingerprint(tmp_path):
     assert manifest["count"] == PAIR_COUNT
     assert manifest["train_count"] == TRAIN_COUNT
     assert manifest["validation_count"] == VALIDATION_COUNT
+    assert manifest["config"]["dataset_format"] == "image-prompt"
+    assert manifest["config"]["caption_column"] == "prompt"
     assert len(manifest["fingerprint"]) == 64
     assert jsonl == records
+
+
+def test_cli_forwards_source_csv_schema_with_legacy_defaults(tmp_path, monkeypatch):
+    raw_checkpoint = tmp_path / "raw.safetensors"
+    base_lora = tmp_path / "base_lora.safetensors"
+    csv_path = tmp_path / "labels.csv"
+    cache_dir = tmp_path / "cache"
+    for path in (raw_checkpoint, base_lora, csv_path):
+        path.write_bytes(b"test")
+    cache_dir.mkdir()
+
+    captured = []
+    monkeypatch.setattr(
+        "krea2.training.gan_pretrain_cache.initialize_distributed",
+        lambda: SimpleNamespace(),
+    )
+    monkeypatch.setattr(
+        "krea2.training.gan_pretrain_cache.destroy_distributed", lambda: None
+    )
+    monkeypatch.setattr(
+        "krea2.training.gan_pretrain_cache._run",
+        lambda **kwargs: captured.append(kwargs),
+    )
+    common = [
+        "--raw-checkpoint",
+        str(raw_checkpoint),
+        "--base-lora",
+        str(base_lora),
+        "--cache-dir",
+        str(cache_dir),
+        "--csv",
+        str(csv_path),
+        "--output-dir",
+        str(tmp_path / "pairs"),
+    ]
+
+    legacy = CliRunner().invoke(main, common)
+    pexels = CliRunner().invoke(
+        main,
+        common
+        + [
+            "--dataset-format",
+            "image-prompt",
+            "--caption-column",
+            "prompt",
+        ],
+    )
+
+    assert legacy.exit_code == 0, legacy.output
+    assert pexels.exit_code == 0, pexels.output
+    assert captured[0]["dataset_format"] == "cc12m-realistic"
+    assert captured[0]["caption_column"] is None
+    assert captured[1]["dataset_format"] == "image-prompt"
+    assert captured[1]["caption_column"] == "prompt"

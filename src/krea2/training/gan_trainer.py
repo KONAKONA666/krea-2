@@ -38,7 +38,12 @@ from krea2.quantization.int8 import (
     set_lora_trainable,
 )
 from krea2.training.cache import offload_vae_encoder_to_cpu
-from krea2.training.data import CC12M_ASPECT_BUCKETS, ImagePromptDataset
+from krea2.training.data import (
+    CC12M_ASPECT_BUCKETS,
+    CC12M_DEFAULT_CAPTION_COLUMN,
+    DATASET_FORMATS,
+    ImagePromptDataset,
+)
 from krea2.training.disk_cache import (
     DiskCachedSFTDataset,
     DistributedShardSampler,
@@ -79,6 +84,8 @@ class GANConfig:
     output_dir: str
     dino_repo: str
     dino_weights: str
+    dataset_format: str = "cc12m-realistic"
+    caption_column: str | None = CC12M_DEFAULT_CAPTION_COLUMN
     discriminator_init: str | None = None
     batch_size: int = 1
     num_workers: int = 0
@@ -709,6 +716,20 @@ def _validate_args(
     show_default=True,
 )
 @click.option(
+    "--dataset-format",
+    type=click.Choice(DATASET_FORMATS),
+    default="cc12m-realistic",
+    show_default=True,
+)
+@click.option(
+    "--caption-column",
+    default=None,
+    help=(
+        "Caption column for cc12m-realistic CSVs; image-prompt always uses "
+        "the prompt column."
+    ),
+)
+@click.option(
     "--output-dir",
     type=click.Path(file_okay=False, path_type=Path),
     default="runs/diffusiongan-pilot",
@@ -803,6 +824,8 @@ def main(
     base_lora,
     cache_dir,
     csv_path,
+    dataset_format,
+    caption_column,
     output_dir,
     dino_repo,
     dino_weights,
@@ -882,6 +905,8 @@ def main(
             base_lora=base_lora,
             cache_dir=cache_dir,
             csv_path=csv_path,
+            dataset_format=dataset_format,
+            caption_column=caption_column,
             output_dir=output_dir,
             dino_repo=dino_repo,
             dino_weights=dino_weights,
@@ -934,6 +959,8 @@ def _run_training(
     base_lora: Path,
     cache_dir: Path,
     csv_path: Path,
+    dataset_format: str,
+    caption_column: str | None,
     output_dir: Path,
     dino_repo: Path,
     dino_weights: Path,
@@ -1008,10 +1035,27 @@ def _run_training(
         raise click.ClickException("--validation-size exceeds the cached dataset")
     source_dataset = ImagePromptDataset(
         csv_path,
-        dataset_format="cc12m-realistic",
-        caption_column="caption_llava_short",
+        dataset_format=dataset_format,
+        caption_column=caption_column,
         aspect_buckets=CC12M_ASPECT_BUCKETS,
     )
+    cache_config = dataset.manifest.get("config", {})
+    cached_dataset_format = cache_config.get("dataset_format")
+    cached_caption_column = cache_config.get("caption_column")
+    if cached_dataset_format is not None and (
+        cached_dataset_format != source_dataset.dataset_format
+    ):
+        raise click.ClickException(
+            "the source CSV dataset format does not match the latent cache "
+            f"({source_dataset.dataset_format!r} != {cached_dataset_format!r})"
+        )
+    if cached_caption_column is not None and (
+        cached_caption_column != source_dataset.caption_column
+    ):
+        raise click.ClickException(
+            "the source CSV caption column does not match the latent cache "
+            f"({source_dataset.caption_column!r} != {cached_caption_column!r})"
+        )
     if len(source_dataset) != len(dataset):
         raise click.ClickException(
             "the source CSV and latent cache contain different row counts"
@@ -1135,6 +1179,8 @@ def _run_training(
         output_dir=str(output_dir),
         dino_repo=str(dino_repo),
         dino_weights=str(dino_weights),
+        dataset_format=source_dataset.dataset_format,
+        caption_column=source_dataset.caption_column,
         discriminator_init=discriminator_init_record,
         batch_size=batch_size,
         num_workers=num_workers,
@@ -1189,6 +1235,18 @@ def _run_training(
         "wandb_project": wandb_project,
         "generator_optimizer_moment_offload": "cpu_between_updates",
     }
+    if (
+        source_dataset.dataset_format != "cc12m-realistic"
+        or source_dataset.caption_column != CC12M_DEFAULT_CAPTION_COLUMN
+    ):
+        # Keep legacy CC12M resume checkpoints compatible while binding all
+        # newly supported source schemas into exact-resume validation.
+        compatibility.update(
+            {
+                "dataset_format": source_dataset.dataset_format,
+                "caption_column": source_dataset.caption_column,
+            }
+        )
     if discriminator_init_record is not None:
         compatibility.update(
             {
@@ -1312,6 +1370,8 @@ def _run_training(
         "discriminator_head_lr": str(discriminator_head_lr),
         "unfrozen_dino_blocks": str(unfrozen_dino_blocks),
         "l2sp_weight": str(l2sp_weight),
+        "dataset_format": source_dataset.dataset_format,
+        "caption_column": source_dataset.caption_column,
     }
     if discriminator_init_record is not None:
         metadata.update(
