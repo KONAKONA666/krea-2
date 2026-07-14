@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from click import ClickException
 from click.testing import CliRunner
 from safetensors.torch import save_file
 from torch import nn
@@ -18,6 +19,7 @@ from krea2.training.gan_trainer import (
     _rng_to_wire,
     _standard_schedule,
     _synchronize_discriminator_head_buffers,
+    _validate_args,
     ensure_empty_conditioning,
     fixed_validation_indices,
     load_discriminator_initialization,
@@ -92,6 +94,25 @@ def test_validation_indices_are_fixed_unique_and_seeded():
     assert first == second
     assert first != different
     assert len(first) == len(set(first)) == 6
+
+
+def test_validation_size_accepts_three_images_per_gpu():
+    arguments = {
+        "steps": 20,
+        "draft_k": 3,
+        "batch_size": 1,
+        "generator_every": 5,
+        "validation_size": 18,
+        "validation_every": 100,
+        "save_every": 200,
+        "keep_checkpoints": 10,
+        "train_steps": 100,
+        "epochs": None,
+    }
+    _validate_args(**arguments)
+    arguments["validation_size"] = 17
+    with pytest.raises(ClickException, match="positive multiple of 6"):
+        _validate_args(**arguments)
 
 
 def test_deployment_validation_schedule_uses_twenty_steps():

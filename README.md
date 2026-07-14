@@ -226,16 +226,19 @@ uv run --extra train torchrun --standalone --nproc_per_node=6 \
   scripts/train_gan.py \
   --epochs 1 \
   --validation-every 100 \
+  --validation-size 18 \
   --save-every 200 \
   --keep-checkpoints 10 \
   --output-dir runs/diffusiongan-cc12m-full
 ```
 
-Rank zero logs scalars and a fixed six-image validation table to
+Rank zero logs scalars and a fixed validation table to
 `konakona/diffusiongan`. `WANDB_KEY` is read from `.env` and mapped to W&B's
-standard API-key variable without printing it. Numbered LoRA, discriminator,
-and exact resume-state bundles are written atomically; once there are more
-than ten bundles, the oldest complete bundle is removed. Resume with:
+standard API-key variable without printing it. Validation size must be a
+positive multiple of the six-GPU world size; `18` generates three images per
+GPU. Numbered LoRA, discriminator, and exact resume-state bundles are written
+atomically; once there are more than ten bundles, the oldest complete bundle
+is removed. Resume with:
 
 ```bash
 uv run --extra train torchrun --standalone --nproc_per_node=6 \

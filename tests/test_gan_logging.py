@@ -182,5 +182,5 @@ def test_active_logger_validates_scalar_and_validation_shapes(monkeypatch):
     logger = WandbLogger(mode="offline")
     with pytest.raises(ValueError, match="not scalar"):
         logger.log_scalars({"bad": torch.ones(2)}, step=1)
-    with pytest.raises(ValueError, match="exactly six"):
-        logger.log_validation(["one"], prompts=["one"], seeds=[1], step=1)
+    with pytest.raises(ValueError, match="same non-zero length"):
+        logger.log_validation(["one"], prompts=[], seeds=[1], step=1)

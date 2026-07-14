@@ -666,9 +666,10 @@ def _validate_args(
         raise click.ClickException("this trainer currently requires --batch-size 1")
     if generator_every <= 0:
         raise click.ClickException("--generator-every must be positive")
-    if validation_size != 6 or validation_every < 0:
+    if validation_size <= 0 or validation_size % 6 or validation_every < 0:
         raise click.ClickException(
-            "--validation-size must be 6 and --validation-every non-negative"
+            "--validation-size must be a positive multiple of 6 and "
+            "--validation-every non-negative"
         )
     if save_every < 0 or keep_checkpoints <= 0:
         raise click.ClickException("invalid checkpoint cadence/retention")
