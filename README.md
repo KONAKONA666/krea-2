@@ -172,7 +172,7 @@ The completed conversion is a 410 MiB BF16 file with the effective LoRA scale
 folded into `lora_B`:
 `runs/cc12m-realistic-r64-lr5e-5/comfyui_lora.safetensors`.
 
-## DINOv3 PatchGAN fine-tuning
+## DINOv3 patch-and-global GAN fine-tuning
 
 `scripts/train_gan.py` adversarially fine-tunes the realistic rank-64 adapter.
 Real examples are the cached posterior modes decoded back through the VAE, so
@@ -181,16 +181,19 @@ instead of learning a VAE reconstruction shortcut. Generated examples start
 from pure Gaussian noise.
 
 The discriminator preserves each native aspect ratio and classifies every
-DINOv3 H+/16 patch. Its frozen prefix is BF16; the last block, final norm, and
-spectral-normalized patch head have FP32 master weights and BF16 computation.
-Training uses patch-balanced hinge losses, DiffAugment, discriminator TTUR,
-gradient clipping, a generator update every five discriminator updates, and
-normalized L2-SP against the starting SFT adapter.
+DINOv3 H+/16 patch while a second head classifies the final CLS token for
+global structure. Its frozen prefix is BF16; the last block, final norm, and
+both spectral-normalized heads have FP32 master weights and BF16 computation.
+Patch and global hinge losses are equally weighted by default and averaged to
+preserve the previous adversarial-loss scale. Training also uses DiffAugment,
+discriminator TTUR, gradient clipping, a generator update every five
+discriminator updates, and normalized L2-SP against the starting SFT adapter.
 
 The default learning rates are `5e-5` for the generator LoRA, `5e-6` for the
-pretrained DINOv3 tail, and `2e-4` for the randomly initialized patch head. The
-head therefore adapts quickly while the pretrained representation moves more
-carefully; the discriminator still receives five updates per generator update.
+pretrained DINOv3 tail, and `2e-4` for the randomly initialized patch and CLS
+heads. The heads therefore adapt quickly while the pretrained representation
+moves more carefully; the discriminator still receives five updates per
+generator update.
 
 Every sample draws its own shifted-time terminal boundary. The first 17 calls
 of the 20-step trajectory are detached, and gradients recurse through the last
@@ -205,16 +208,30 @@ uv run --extra train torchrun --standalone --nproc_per_node=6 \
   --output-dir runs/diffusiongan-pilot
 ```
 
-To start from a binary real/generated discriminator pretraining run, pass its
+Pretrain both real/generated heads on the cached 500 image pairs. Early stopping
+requires combined balanced accuracy of at least `0.75`, each branch at least
+`0.70`, positive separation in both heads, and at most a `0.05` difference
+between real and fake accuracy for two consecutive validations:
+
+```bash
+uv run --extra train torchrun --standalone --nproc_per_node=6 \
+  scripts/pretrain_gan_discriminator.py \
+  --manifest ~/cc12m/dinov3_gan_pairs_500 \
+  --output-dir runs/diffusiongan-d-pretrain-patch-cls
+```
+
+To start from that binary real/generated pretraining run, pass its
 trainable safetensors checkpoint with `--discriminator-init`. The loader
 strictly checks every trainable DINO tail, norm, head, and spectral-normalization
-buffer, and rejects checkpoints trained with a different unfrozen-block count:
+buffer, and rejects checkpoints trained with a different unfrozen-block count.
+Legacy v1 patch-only checkpoints remain accepted and initialize the CLS head
+from the patch-head state:
 
 ```bash
 uv run --extra train torchrun --standalone --nproc_per_node=6 \
   scripts/train_gan.py \
   --discriminator-init \
-    runs/dinov3-discriminator-pretrain/discriminator_pretrained.safetensors \
+    runs/diffusiongan-d-pretrain-patch-cls/discriminator_pretrained_target.safetensors \
   --train-steps 100 \
   --output-dir runs/diffusiongan-pilot
 ```
@@ -225,13 +242,16 @@ Run one complete cached-dataset epoch after the pilot succeeds:
 uv run --extra train torchrun --standalone --nproc_per_node=6 \
   scripts/train_gan.py \
   --epochs 1 \
+  --discriminator-init \
+    runs/diffusiongan-d-pretrain-patch-cls/discriminator_pretrained_target.safetensors \
+  --validation-size 18 \
   --validation-every 100 \
   --save-every 200 \
   --keep-checkpoints 10 \
   --output-dir runs/diffusiongan-cc12m-full
 ```
 
-Rank zero logs scalars and a fixed six-image validation table to
+Rank zero logs scalars and a fixed 18-image validation table to
 `konakona/diffusiongan`. `WANDB_KEY` is read from `.env` and mapped to W&B's
 standard API-key variable without printing it. Numbered LoRA, discriminator,
 and exact resume-state bundles are written atomically; once there are more

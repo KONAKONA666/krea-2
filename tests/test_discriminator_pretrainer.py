@@ -175,6 +175,38 @@ def test_validation_target_rejects_class_collapse(metrics, expected):
     )
 
 
+def test_validation_target_uses_combined_heads_and_enforces_class_balance():
+    metrics = {
+        "d_balanced_accuracy": 0.80,
+        "d_real_accuracy": 0.82,
+        "d_fake_accuracy": 0.78,
+        "d_logit_gap": 0.4,
+        "d_global_balanced_accuracy": 0.76,
+        "d_global_real_accuracy": 0.78,
+        "d_global_fake_accuracy": 0.74,
+        "d_global_logit_gap": 0.2,
+        "d_combined_balanced_accuracy": 0.78,
+        "d_combined_real_accuracy": 0.80,
+        "d_combined_fake_accuracy": 0.76,
+        "d_combined_logit_gap": 0.3,
+    }
+    assert validation_target_reached(
+        metrics,
+        target_balanced_accuracy=0.75,
+        target_min_class_accuracy=0.50,
+        target_max_class_accuracy_gap=0.05,
+    )
+
+    metrics["d_combined_real_accuracy"] = 0.84
+    metrics["d_combined_fake_accuracy"] = 0.72
+    assert not validation_target_reached(
+        metrics,
+        target_balanced_accuracy=0.75,
+        target_min_class_accuracy=0.50,
+        target_max_class_accuracy_gap=0.05,
+    )
+
+
 def test_numbered_checkpoint_rotation_deletes_oldest(tmp_path):
     for step in (25, 50, 75, 100):
         (tmp_path / f"discriminator_pretrain_step_{step:06d}.safetensors").touch()
@@ -199,6 +231,9 @@ def test_spectral_head_buffers_are_broadcast_once(monkeypatch):
             self.head = nn.Module()
             self.head.register_buffer("u", torch.tensor(1.0))
             self.head.register_buffer("v", torch.tensor(2.0))
+            self.global_head = nn.Module()
+            self.global_head.register_buffer("u", torch.tensor(3.0))
+            self.global_head.register_buffer("v", torch.tensor(4.0))
 
     observed = []
     monkeypatch.setattr(
@@ -211,5 +246,7 @@ def test_spectral_head_buffers_are_broadcast_once(monkeypatch):
     assert [tensor for tensor, _ in observed] == [
         discriminator.head.u,
         discriminator.head.v,
+        discriminator.global_head.u,
+        discriminator.global_head.v,
     ]
-    assert [src for _, src in observed] == [0, 0]
+    assert [src for _, src in observed] == [0, 0, 0, 0]

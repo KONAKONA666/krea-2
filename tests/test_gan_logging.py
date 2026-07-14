@@ -75,7 +75,7 @@ def test_disabled_and_non_main_loggers_never_import_wandb(monkeypatch, tmp_path)
     assert "WANDB_API_KEY" not in os.environ
 
 
-def test_online_logger_resumes_and_logs_scalars_and_six_images(
+def test_online_logger_resumes_and_logs_scalars_and_eighteen_images(
     monkeypatch, tmp_path
 ):
     fake_wandb = fake_wandb_module()
@@ -117,10 +117,10 @@ def test_online_logger_resumes_and_logs_scalars_and_six_images(
     assert scalars == {"loss/generator": 1.25, "step/g": 4}
     assert scalar_kwargs == {"step": 20, "commit": False}
 
-    images = [f"validation-{index}.png" for index in range(6)]
-    prompts = [f"prompt {index}" for index in range(6)]
-    seeds = [100 + index for index in range(6)]
-    ranks = list(range(6))
+    images = [f"validation-{index}.png" for index in range(18)]
+    prompts = [f"prompt {index}" for index in range(18)]
+    seeds = [100 + index for index in range(18)]
+    ranks = [index % 6 for index in range(18)]
     logger.log_validation(
         images,
         prompts=prompts,
@@ -131,9 +131,9 @@ def test_online_logger_resumes_and_logs_scalars_and_six_images(
     logged, kwargs = fake_wandb.run.logs[1]
     table = logged["validation/images"]
     assert table.columns == ["step", "rank", "seed", "prompt", "image"]
-    assert len(table.data) == 6
-    assert table.data[5][:4] == [100, 5, 105, "prompt 5"]
-    assert table.data[5][4].caption == "rank=5 seed=105 | prompt 5"
+    assert len(table.data) == 18
+    assert table.data[17][:4] == [100, 5, 117, "prompt 17"]
+    assert table.data[17][4].caption == "rank=5 seed=117 | prompt 17"
     assert kwargs == {"step": 100, "commit": True}
 
     run = fake_wandb.run
@@ -182,5 +182,5 @@ def test_active_logger_validates_scalar_and_validation_shapes(monkeypatch):
     logger = WandbLogger(mode="offline")
     with pytest.raises(ValueError, match="not scalar"):
         logger.log_scalars({"bad": torch.ones(2)}, step=1)
-    with pytest.raises(ValueError, match="exactly six"):
-        logger.log_validation(["one"], prompts=["one"], seeds=[1], step=1)
+    with pytest.raises(ValueError, match="same non-zero length"):
+        logger.log_validation(["one"], prompts=[], seeds=[1], step=1)

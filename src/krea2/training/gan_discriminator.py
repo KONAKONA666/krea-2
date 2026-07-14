@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import gc
 import importlib
+import math
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -233,7 +234,7 @@ def _module_device(module: nn.Module) -> torch.device:
 
 
 class DinoPatchDiscriminator(nn.Module):
-    """Patchwise real/generated classifier backed by a DINOv3 ViT."""
+    """Patchwise and optional global classifiers backed by a DINOv3 ViT."""
 
     def __init__(
         self,
@@ -285,15 +286,16 @@ class DinoPatchDiscriminator(nn.Module):
         self.backbone.norm.to(dtype=torch.float32)
         self.backbone.norm.requires_grad_(True)
 
-        linear = nn.Linear(
-            embed_dim,
-            1,
-            device=_module_device(backbone),
-            dtype=torch.float32,
-        )
-        nn.init.normal_(linear.weight, mean=0.0, std=0.02)
-        nn.init.zeros_(linear.bias)
-        self.head = nn.utils.parametrizations.spectral_norm(linear)
+        device = _module_device(backbone)
+
+        def make_head() -> nn.Module:
+            linear = nn.Linear(embed_dim, 1, device=device, dtype=torch.float32)
+            nn.init.normal_(linear.weight, mean=0.0, std=0.02)
+            nn.init.zeros_(linear.bias)
+            return nn.utils.parametrizations.spectral_norm(linear)
+
+        self.head = make_head()
+        self.global_head = make_head()
         self.backbone.eval()
 
     def train(self, mode: bool = True) -> DinoPatchDiscriminator:
@@ -310,6 +312,7 @@ class DinoPatchDiscriminator(nn.Module):
 
     def head_parameters(self) -> Iterator[nn.Parameter]:
         yield from self.head.parameters()
+        yield from self.global_head.parameters()
 
     def discriminator_parameters(self) -> Iterator[nn.Parameter]:
         yield from self.backbone_trainable_parameters()
@@ -328,17 +331,20 @@ class DinoPatchDiscriminator(nn.Module):
         parameters = list(self.discriminator_parameters())
         prior = [parameter.requires_grad for parameter in parameters]
         head_training = self.head.training
+        global_head_training = self.global_head.training
         for parameter in parameters:
             parameter.requires_grad_(False)
         # Spectral normalization updates its power-iteration buffers in train
         # mode.  A G update must not mutate discriminator state.
         self.head.eval()
+        self.global_head.eval()
         try:
             yield
         finally:
             for parameter, requires_grad in zip(parameters, prior):
                 parameter.requires_grad_(requires_grad)
             self.head.train(head_training)
+            self.global_head.train(global_head_training)
 
     def optimizer_param_groups(
         self,
@@ -348,7 +354,7 @@ class DinoPatchDiscriminator(nn.Module):
         backbone_weight_decay: float = 0.0,
         head_weight_decay: float = 0.01,
     ) -> list[dict[str, Any]]:
-        """Return separate AdamW groups for the DINO tail and patch head."""
+        """Return separate AdamW groups for the DINO tail and both heads."""
 
         return [
             {
@@ -448,11 +454,11 @@ class DinoPatchDiscriminator(nn.Module):
 
     def _patch_logits(
         self,
-        tokens: torch.Tensor,
+        normalized_tokens: torch.Tensor,
         grid: tuple[int, int],
     ) -> torch.Tensor:
         patch_start = int(getattr(self.backbone, "n_storage_tokens", 0)) + 1
-        patch_tokens = self.backbone.norm(tokens[:, patch_start:])
+        patch_tokens = normalized_tokens[:, patch_start:]
         batch, sequence, _ = patch_tokens.shape
         height, width = grid
         if sequence != height * width:
@@ -462,6 +468,11 @@ class DinoPatchDiscriminator(nn.Module):
         logits = self.head(patch_tokens).squeeze(-1)
         return logits.reshape(batch, height, width)
 
+    def _global_logits(self, normalized_tokens: torch.Tensor) -> torch.Tensor:
+        # DINOv3 always places the CLS token first, before storage and patch
+        # tokens.  Keep the singleton classifier dimension for a stable API.
+        return self.global_head(normalized_tokens[:, 0])
+
     def forward(
         self,
         images: torch.Tensor,
@@ -469,11 +480,15 @@ class DinoPatchDiscriminator(nn.Module):
         for_generator: bool = False,
         augment: bool = True,
         generator: torch.Generator | None = None,
-    ) -> torch.Tensor:
-        """Return one real/generated logit per native DINO image patch.
+        return_global: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Return patch logits and, when requested, a CLS-token global logit.
 
         Use ``for_generator=False`` for D updates and ``for_generator=True``
-        inside :meth:`frozen_for_generator` for G updates.
+        inside :meth:`frozen_for_generator` for G updates.  The default return
+        value remains the patch tensor for compatibility.  With
+        ``return_global=True``, return ``(patch_logits, global_logits)`` where
+        the latter has shape ``[batch, 1]``.
         """
 
         self._validate_images(images)
@@ -485,7 +500,11 @@ class DinoPatchDiscriminator(nn.Module):
                 tokens, grid = self._generator_features(prepared)
             else:
                 tokens, grid = self._discriminator_features(prepared)
-            return self._patch_logits(tokens, grid)
+            normalized_tokens = self.backbone.norm(tokens)
+            patch_logits = self._patch_logits(normalized_tokens, grid)
+            if not return_global:
+                return patch_logits
+            return patch_logits, self._global_logits(normalized_tokens)
 
 
 def _import_local_dinov3_builder(repo_path: Path):
@@ -560,56 +579,188 @@ def _per_image_mean(values: torch.Tensor) -> torch.Tensor:
     return values.float().flatten(start_dim=1).mean(dim=1)
 
 
-def discriminator_hinge_loss(
+def _validate_global_weight(global_weight: float) -> float:
+    try:
+        weight = float(global_weight)
+    except (TypeError, ValueError) as exc:
+        raise TypeError("global_weight must be a finite non-negative number") from exc
+    if not math.isfinite(weight) or weight < 0:
+        raise ValueError("global_weight must be a finite non-negative number")
+    return weight
+
+
+def _validate_global_logits(
+    logits: torch.Tensor,
+    *,
+    batch_size: int,
+    name: str,
+) -> None:
+    if logits.ndim != 2 or logits.shape != (batch_size, 1):
+        raise ValueError(f"{name} must have shape [batch, 1]")
+
+
+def _blend(
+    patch_value: torch.Tensor,
+    global_value: torch.Tensor,
+    global_weight: float,
+) -> torch.Tensor:
+    # Avoid even a zero multiplication so w=0 preserves the legacy value and
+    # autograd graph exactly, including when global logits are also supplied.
+    if global_weight == 0:
+        return patch_value
+    return (patch_value + global_weight * global_value) / (1.0 + global_weight)
+
+
+def _discriminator_branch_metrics(
     real_logits: torch.Tensor,
     fake_logits: torch.Tensor,
-) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """Per-image-balanced patch hinge loss and detached logging metrics."""
-
+) -> dict[str, torch.Tensor]:
     real = real_logits.float()
     fake = fake_logits.float()
     real_loss = _per_image_mean(F.relu(1.0 - real)).mean()
     fake_loss = _per_image_mean(F.relu(1.0 + fake)).mean()
-    loss = real_loss + fake_loss
     real_score = _per_image_mean(real).mean()
     fake_score = _per_image_mean(fake).mean()
     real_accuracy = _per_image_mean((real > 0).float()).mean()
     fake_accuracy = _per_image_mean((fake < 0).float()).mean()
-    metrics = {
-        "d_loss": loss.detach(),
-        "d_real_loss": real_loss.detach(),
-        "d_fake_loss": fake_loss.detach(),
-        "d_real_logit": real_score.detach(),
-        "d_fake_logit": fake_score.detach(),
-        "d_real_accuracy": real_accuracy.detach(),
-        "d_fake_accuracy": fake_accuracy.detach(),
-        "d_balanced_accuracy": ((real_accuracy + fake_accuracy) * 0.5).detach(),
-        "d_logit_gap": (real_score - fake_score).detach(),
-        "d_logit_midpoint": ((real_score + fake_score) * 0.5).detach(),
-        "d_real_margin": (real_score - 1.0).detach(),
-        "d_fake_margin": (-fake_score - 1.0).detach(),
-        "d_real_hinge_active": _per_image_mean((real < 1.0).float())
-        .mean()
-        .detach(),
-        "d_fake_hinge_active": _per_image_mean((fake > -1.0).float())
-        .mean()
-        .detach(),
+    return {
+        "loss": real_loss + fake_loss,
+        "real_loss": real_loss,
+        "fake_loss": fake_loss,
+        "real_logit": real_score,
+        "fake_logit": fake_score,
+        "real_accuracy": real_accuracy,
+        "fake_accuracy": fake_accuracy,
+        "balanced_accuracy": (real_accuracy + fake_accuracy) * 0.5,
+        "logit_gap": real_score - fake_score,
+        "logit_midpoint": (real_score + fake_score) * 0.5,
+        "real_margin": real_score - 1.0,
+        "fake_margin": -fake_score - 1.0,
+        "real_hinge_active": _per_image_mean((real < 1.0).float()).mean(),
+        "fake_hinge_active": _per_image_mean((fake > -1.0).float()).mean(),
     }
+
+
+def discriminator_hinge_loss(
+    real_logits: torch.Tensor,
+    fake_logits: torch.Tensor,
+    *,
+    real_global_logits: torch.Tensor | None = None,
+    fake_global_logits: torch.Tensor | None = None,
+    global_weight: float = 0.0,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Blend per-image-balanced patch and optional global hinge losses."""
+
+    weight = _validate_global_weight(global_weight)
+    has_real_global = real_global_logits is not None
+    has_fake_global = fake_global_logits is not None
+    if has_real_global != has_fake_global:
+        raise ValueError("real_global_logits and fake_global_logits must be paired")
+    if weight > 0 and not has_real_global:
+        raise ValueError("global logits are required when global_weight is positive")
+
+    patch = _discriminator_branch_metrics(real_logits, fake_logits)
+    global_metrics: dict[str, torch.Tensor] | None = None
+    if real_global_logits is not None and fake_global_logits is not None:
+        _validate_global_logits(
+            real_global_logits,
+            batch_size=real_logits.shape[0],
+            name="real_global_logits",
+        )
+        _validate_global_logits(
+            fake_global_logits,
+            batch_size=fake_logits.shape[0],
+            name="fake_global_logits",
+        )
+        global_metrics = _discriminator_branch_metrics(
+            real_global_logits, fake_global_logits
+        )
+
+    if global_metrics is None:
+        combined = patch
+    else:
+        combined = {
+            name: _blend(value, global_metrics[name], weight)
+            for name, value in patch.items()
+        }
+    loss = combined["loss"]
+
+    # Historical metrics remain patch-oriented except d_loss, which is the
+    # actual optimized objective.  Explicit namespaces remove ambiguity.
+    metrics = {"d_loss": loss.detach()}
+    metrics.update(
+        {f"d_{name}": value.detach() for name, value in patch.items() if name != "loss"}
+    )
+    metrics.update({f"d_patch_{name}": value.detach() for name, value in patch.items()})
+    metrics.update(
+        {f"d_combined_{name}": value.detach() for name, value in combined.items()}
+    )
+    if global_metrics is not None:
+        metrics.update(
+            {
+                f"d_global_{name}": value.detach()
+                for name, value in global_metrics.items()
+            }
+        )
     return loss, metrics
 
 
 def generator_hinge_loss(
     fake_logits: torch.Tensor,
+    *,
+    global_logits: torch.Tensor | None = None,
+    global_weight: float = 0.0,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """Non-saturating patch hinge generator loss, balanced per image."""
+    """Blend patch and optional CLS-token non-saturating generator losses."""
 
-    fake_score = _per_image_mean(fake_logits).mean()
-    loss = -fake_score
+    weight = _validate_global_weight(global_weight)
+    if weight > 0 and global_logits is None:
+        raise ValueError("global_logits are required when global_weight is positive")
+
+    patch_score = _per_image_mean(fake_logits).mean()
+    patch_loss = -patch_score
+    patch_fool_accuracy = _per_image_mean((fake_logits > 0).float()).mean()
+
+    global_score: torch.Tensor | None = None
+    global_loss: torch.Tensor | None = None
+    global_fool_accuracy: torch.Tensor | None = None
+    if global_logits is not None:
+        _validate_global_logits(
+            global_logits,
+            batch_size=fake_logits.shape[0],
+            name="global_logits",
+        )
+        global_score = _per_image_mean(global_logits).mean()
+        global_loss = -global_score
+        global_fool_accuracy = _per_image_mean((global_logits > 0).float()).mean()
+
+    if global_loss is None:
+        loss = patch_loss
+        combined_score = patch_score
+        combined_fool_accuracy = patch_fool_accuracy
+    else:
+        loss = _blend(patch_loss, global_loss, weight)
+        combined_score = _blend(patch_score, global_score, weight)
+        combined_fool_accuracy = _blend(
+            patch_fool_accuracy, global_fool_accuracy, weight
+        )
     metrics = {
         "g_adversarial_loss": loss.detach(),
-        "g_fake_logit": fake_score.detach(),
-        "g_fool_accuracy": _per_image_mean((fake_logits > 0).float())
-        .mean()
-        .detach(),
+        "g_fake_logit": patch_score.detach(),
+        "g_fool_accuracy": patch_fool_accuracy.detach(),
+        "g_patch_adversarial_loss": patch_loss.detach(),
+        "g_patch_fake_logit": patch_score.detach(),
+        "g_patch_fool_accuracy": patch_fool_accuracy.detach(),
+        "g_combined_adversarial_loss": loss.detach(),
+        "g_combined_fake_logit": combined_score.detach(),
+        "g_combined_fool_accuracy": combined_fool_accuracy.detach(),
     }
+    if global_loss is not None:
+        metrics.update(
+            {
+                "g_global_adversarial_loss": global_loss.detach(),
+                "g_global_fake_logit": global_score.detach(),
+                "g_global_fool_accuracy": global_fool_accuracy.detach(),
+            }
+        )
     return loss, metrics

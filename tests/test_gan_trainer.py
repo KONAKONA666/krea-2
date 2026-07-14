@@ -5,10 +5,12 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from click import ClickException
 from click.testing import CliRunner
 from safetensors.torch import save_file
 from torch import nn
 
+from krea2.training.discriminator_pretrainer import save_discriminator_checkpoint
 from krea2.training.gan_state import trainable_state_tensors
 from krea2.training.gan_trainer import (
     DISCRIMINATOR_CHECKPOINT_FORMAT,
@@ -18,6 +20,7 @@ from krea2.training.gan_trainer import (
     _rng_to_wire,
     _standard_schedule,
     _synchronize_discriminator_head_buffers,
+    _validate_args,
     ensure_empty_conditioning,
     fixed_validation_indices,
     load_discriminator_initialization,
@@ -33,6 +36,7 @@ class TinyInitDiscriminator(nn.Module):
         self.frozen_prefix = nn.Linear(4, 4)
         self.tail = nn.Linear(4, 4)
         self.head = nn.utils.parametrizations.spectral_norm(nn.Linear(4, 1))
+        self.global_head = nn.utils.parametrizations.spectral_norm(nn.Linear(4, 1))
         self.frozen_prefix.requires_grad_(False)
 
 
@@ -94,6 +98,26 @@ def test_validation_indices_are_fixed_unique_and_seeded():
     assert len(first) == len(set(first)) == 6
 
 
+def test_validation_size_accepts_three_images_per_gpu():
+    arguments = {
+        "steps": 20,
+        "draft_k": 3,
+        "batch_size": 1,
+        "generator_every": 5,
+        "global_loss_weight": 1.0,
+        "validation_size": 18,
+        "validation_every": 100,
+        "save_every": 200,
+        "keep_checkpoints": 10,
+        "train_steps": 100,
+        "epochs": None,
+    }
+    _validate_args(**arguments)
+    arguments["validation_size"] = 17
+    with pytest.raises(ClickException, match="positive multiple of 6"):
+        _validate_args(**arguments)
+
+
 def test_deployment_validation_schedule_uses_twenty_steps():
     schedule = _standard_schedule(
         latent_height=64,
@@ -134,6 +158,7 @@ def test_cli_documents_twenty_step_defaults():
     assert result.exit_code == 0
     assert "--steps INTEGER" in result.output
     assert "--discriminator-init FILE" in result.output
+    assert "--global-loss-weight FLOAT" in result.output
     assert "[default: 20]" in result.output
     assert Path("scripts/train_gan.py").is_file()
 
@@ -175,6 +200,34 @@ def test_pretrained_discriminator_init_strictly_restores_trainable_subset(tmp_pa
         torch.testing.assert_close(tensor, frozen_before[name], atol=0, rtol=0)
 
 
+def test_v2_pretrainer_checkpoint_roundtrips_through_online_loader(tmp_path):
+    source = TinyInitDiscriminator()
+    path = tmp_path / "pretrained-v2.safetensors"
+    save_discriminator_checkpoint(
+        path,
+        source,
+        metadata={
+            "format": DISCRIMINATOR_CHECKPOINT_FORMAT,
+            "format_version": DISCRIMINATOR_CHECKPOINT_VERSION,
+            "unfrozen_dino_blocks": "1",
+            "global_loss_weight": "1.0",
+        },
+    )
+
+    target = TinyInitDiscriminator()
+    metadata = load_discriminator_initialization(
+        target, path, unfrozen_dino_blocks=1
+    )
+
+    assert metadata["format_version"] == "2"
+    assert metadata["global_loss_weight"] == "1.0"
+    source_state = trainable_state_tensors(source)
+    target_state = trainable_state_tensors(target)
+    assert source_state.keys() == target_state.keys()
+    for name, tensor in source_state.items():
+        torch.testing.assert_close(tensor, target_state[name], atol=0, rtol=0)
+
+
 def test_pretrained_discriminator_init_rejects_incomplete_state(tmp_path):
     discriminator = TinyInitDiscriminator()
     missing = next(iter(trainable_state_tensors(discriminator)))
@@ -185,6 +238,36 @@ def test_pretrained_discriminator_init_rejects_incomplete_state(tmp_path):
         load_discriminator_initialization(
             TinyInitDiscriminator(), path, unfrozen_dino_blocks=1
         )
+
+
+def test_legacy_patch_only_init_bootstraps_cls_head(tmp_path):
+    source = TinyInitDiscriminator()
+    tensors = {
+        name: tensor.clone().contiguous()
+        for name, tensor in trainable_state_tensors(source).items()
+        if not name.startswith("global_head.")
+    }
+    path = tmp_path / "legacy-patch-only.safetensors"
+    save_file(
+        tensors,
+        path,
+        metadata={
+            "format": DISCRIMINATOR_CHECKPOINT_FORMAT,
+            "format_version": "1",
+            "unfrozen_dino_blocks": "1",
+        },
+    )
+
+    target = TinyInitDiscriminator()
+    metadata = load_discriminator_initialization(
+        target, path, unfrozen_dino_blocks=1
+    )
+
+    assert metadata["global_head_initialization"] == "copied_from_patch_head"
+    restored = trainable_state_tensors(target)
+    for global_name in (name for name in restored if name.startswith("global_head.")):
+        patch_name = f"head.{global_name.removeprefix('global_head.')}"
+        torch.testing.assert_close(restored[global_name], restored[patch_name])
 
 
 def test_pretrained_discriminator_init_rejects_wrong_tail_depth(tmp_path):
@@ -207,7 +290,9 @@ def test_pretrained_discriminator_init_rejects_wrong_tail_depth(tmp_path):
 
 def test_discriminator_head_buffers_are_broadcast_from_rank_zero(monkeypatch):
     discriminator = TinyInitDiscriminator()
-    buffers = list(discriminator.head.buffers())
+    buffers = list(discriminator.head.buffers()) + list(
+        discriminator.global_head.buffers()
+    )
     calls = []
 
     def fake_broadcast(tensor, *, src):

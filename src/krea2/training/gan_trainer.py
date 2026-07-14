@@ -1,14 +1,16 @@
-"""Distributed DINOv3 PatchGAN training for the KREA 2 LoRA generator.
+"""Distributed DINOv3 patch-and-global GAN training for KREA 2 LoRA.
 
 The generator starts from the realistic CC12M SFT adapter and is optimized
 only through the final differentiable DRaFT-K integration steps.  The
-discriminator classifies every DINOv3 patch token; only its final blocks,
-normalization, and spectral-normalized patch head are trainable.
+discriminator classifies every DINOv3 patch token and its global CLS token;
+only its final blocks, normalization, and spectral-normalized heads are
+trainable.
 """
 
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import time
 from contextlib import nullcontext
@@ -93,6 +95,7 @@ class GANConfig:
     generator_lr: float = 5e-5
     discriminator_backbone_lr: float = 5e-6
     discriminator_head_lr: float = 2e-4
+    global_loss_weight: float = 1.0
     l2sp_weight: float = 0.1
     max_generator_grad_norm: float = 1.0
     max_discriminator_grad_norm: float = 1.0
@@ -237,8 +240,9 @@ def _synchronize_discriminator_head_buffers(discriminator, distributed) -> None:
     """Keep spectral-normalization power vectors identical on every rank."""
     if not distributed.enabled:
         return
-    for buffer in discriminator.head.buffers():
-        dist.broadcast(buffer, src=0)
+    for head in (discriminator.head, discriminator.global_head):
+        for buffer in head.buffers():
+            dist.broadcast(buffer, src=0)
 
 
 def _grad_norm(parameters: list[nn.Parameter], max_norm: float) -> torch.Tensor:
@@ -270,7 +274,29 @@ def move_adam_moments(
 
 
 DISCRIMINATOR_CHECKPOINT_FORMAT = "krea2.dinov3_patch_discriminator"
-DISCRIMINATOR_CHECKPOINT_VERSION = "1"
+DISCRIMINATOR_CHECKPOINT_VERSION = "2"
+LEGACY_DISCRIMINATOR_CHECKPOINT_VERSION = "1"
+
+
+def _upgrade_patch_only_discriminator_state(
+    discriminator: nn.Module,
+    tensors: dict[str, torch.Tensor],
+) -> bool:
+    """Initialize a missing CLS head from a legacy patch-head checkpoint."""
+
+    expected = set(trainable_state_tensors(discriminator))
+    found = set(tensors)
+    global_names = {name for name in expected if name.startswith("global_head.")}
+    if not global_names or expected - found != global_names or found - expected:
+        return False
+    additions: dict[str, torch.Tensor] = {}
+    for global_name in global_names:
+        patch_name = f"head.{global_name.removeprefix('global_head.')}"
+        if patch_name not in tensors:
+            return False
+        additions[global_name] = tensors[patch_name].clone()
+    tensors.update(additions)
+    return True
 
 
 def load_discriminator_initialization(
@@ -302,10 +328,14 @@ def load_discriminator_initialization(
                 "unsupported discriminator initialization format: "
                 f"{checkpoint_format!r}"
             )
-        if metadata.get("format_version") != DISCRIMINATOR_CHECKPOINT_VERSION:
+        format_version = metadata.get("format_version")
+        if format_version not in {
+            LEGACY_DISCRIMINATOR_CHECKPOINT_VERSION,
+            DISCRIMINATOR_CHECKPOINT_VERSION,
+        }:
             raise RuntimeError(
                 "unsupported discriminator initialization format version: "
-                f"{metadata.get('format_version')!r}"
+                f"{format_version!r}"
             )
     checkpoint_blocks = metadata.get("unfrozen_dino_blocks")
     if checkpoint_blocks is not None:
@@ -331,12 +361,24 @@ def load_discriminator_initialization(
         raise RuntimeError(
             f"discriminator initialization contains non-finite tensors: {nonfinite}"
         )
+    migrated_global_head = _upgrade_patch_only_discriminator_state(
+        discriminator, tensors
+    )
+    if (
+        migrated_global_head
+        and metadata.get("format_version") == DISCRIMINATOR_CHECKPOINT_VERSION
+    ):
+        raise RuntimeError(
+            "version 2 discriminator initialization is missing its global CLS head"
+        )
     try:
         load_trainable_state_tensors(discriminator, tensors)
     except RuntimeError as exc:
         raise RuntimeError(
             f"invalid discriminator initialization {source}: {exc}"
         ) from exc
+    if migrated_global_head:
+        metadata["global_head_initialization"] = "copied_from_patch_head"
     return metadata
 
 
@@ -653,6 +695,7 @@ def _validate_args(
     draft_k: int,
     batch_size: int,
     generator_every: int,
+    global_loss_weight: float,
     validation_size: int,
     validation_every: int,
     save_every: int,
@@ -666,9 +709,12 @@ def _validate_args(
         raise click.ClickException("this trainer currently requires --batch-size 1")
     if generator_every <= 0:
         raise click.ClickException("--generator-every must be positive")
-    if validation_size != 6 or validation_every < 0:
+    if not math.isfinite(global_loss_weight) or global_loss_weight < 0:
+        raise click.ClickException("--global-loss-weight must be non-negative")
+    if validation_size <= 0 or validation_size % 6 or validation_every < 0:
         raise click.ClickException(
-            "--validation-size must be 6 and --validation-every non-negative"
+            "--validation-size must be a positive multiple of 6 and "
+            "--validation-every must be non-negative"
         )
     if save_every < 0 or keep_checkpoints <= 0:
         raise click.ClickException("invalid checkpoint cadence/retention")
@@ -682,7 +728,7 @@ def _validate_args(
         raise click.ClickException("--epochs must be positive")
 
 
-@click.command(help="Train a KREA 2 LoRA with a DINOv3 patch discriminator.")
+@click.command(help="Train a KREA 2 LoRA with DINOv3 patch and CLS discriminators.")
 @click.option(
     "--raw-checkpoint",
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
@@ -751,6 +797,16 @@ def _validate_args(
     "--discriminator-backbone-lr", type=float, default=5e-6, show_default=True
 )
 @click.option("--discriminator-head-lr", type=float, default=2e-4, show_default=True)
+@click.option(
+    "--global-loss-weight",
+    type=float,
+    default=1.0,
+    show_default=True,
+    help=(
+        "CLS-head weight relative to patch loss. Both are normalized by "
+        "1 + weight so the adversarial scale stays stable."
+    ),
+)
 @click.option("--l2sp-weight", type=float, default=0.1, show_default=True)
 @click.option("--max-generator-grad-norm", type=float, default=1.0, show_default=True)
 @click.option(
@@ -821,6 +877,7 @@ def main(
     generator_lr,
     discriminator_backbone_lr,
     discriminator_head_lr,
+    global_loss_weight,
     l2sp_weight,
     max_generator_grad_norm,
     max_discriminator_grad_norm,
@@ -849,6 +906,7 @@ def main(
         draft_k=draft_k,
         batch_size=batch_size,
         generator_every=generator_every,
+        global_loss_weight=global_loss_weight,
         validation_size=validation_size,
         validation_every=validation_every,
         save_every=save_every,
@@ -900,6 +958,7 @@ def main(
             generator_lr=generator_lr,
             discriminator_backbone_lr=discriminator_backbone_lr,
             discriminator_head_lr=discriminator_head_lr,
+            global_loss_weight=global_loss_weight,
             l2sp_weight=l2sp_weight,
             max_generator_grad_norm=max_generator_grad_norm,
             max_discriminator_grad_norm=max_discriminator_grad_norm,
@@ -952,6 +1011,7 @@ def _run_training(
     generator_lr: float,
     discriminator_backbone_lr: float,
     discriminator_head_lr: float,
+    global_loss_weight: float,
     l2sp_weight: float,
     max_generator_grad_norm: float,
     max_discriminator_grad_norm: float,
@@ -1148,6 +1208,7 @@ def _run_training(
         generator_lr=generator_lr,
         discriminator_backbone_lr=discriminator_backbone_lr,
         discriminator_head_lr=discriminator_head_lr,
+        global_loss_weight=global_loss_weight,
         l2sp_weight=l2sp_weight,
         max_generator_grad_norm=max_generator_grad_norm,
         max_discriminator_grad_norm=max_discriminator_grad_norm,
@@ -1161,7 +1222,7 @@ def _run_training(
         quantization_type=quantization_type,
     )
     compatibility = {
-        "format": "krea2-dinov3-patchgan-v1",
+        "format": "krea2-dinov3-patch-cls-gan-v2",
         "raw_checkpoint": str(raw_checkpoint),
         "base_lora": str(base_lora),
         "cache_fingerprint": dataset.fingerprint,
@@ -1179,6 +1240,7 @@ def _run_training(
         "generator_lr": float(generator_lr),
         "discriminator_backbone_lr": float(discriminator_backbone_lr),
         "discriminator_head_lr": float(discriminator_head_lr),
+        "global_loss_weight": float(global_loss_weight),
         "l2sp_weight": float(l2sp_weight),
         "max_generator_grad_norm": float(max_generator_grad_norm),
         "max_discriminator_grad_norm": float(max_discriminator_grad_norm),
@@ -1291,7 +1353,7 @@ def _run_training(
         env_file=env_file,
         name=output_dir.name,
         output_dir=output_dir,
-        tags=["krea2", "dinov3", "patchgan", "draft-k"],
+        tags=["krea2", "dinov3", "patchgan", "cls", "draft-k"],
     )
     wandb_run_id = logger.run_id
     if resume_state is not None:
@@ -1299,7 +1361,7 @@ def _run_training(
             resume_state["rank_rng_states"][distributed.rank], device=device
         )
     metadata = {
-        "objective": "dinov3_patchgan",
+        "objective": "dinov3_patch_cls_gan",
         "initial_lora_digest": initial_lora_digest,
         "rank": "64",
         "quantization_type": quantization_type,
@@ -1309,6 +1371,7 @@ def _run_training(
         "generator_lr": str(generator_lr),
         "discriminator_backbone_lr": str(discriminator_backbone_lr),
         "discriminator_head_lr": str(discriminator_head_lr),
+        "global_loss_weight": str(global_loss_weight),
         "unfrozen_dino_blocks": str(unfrozen_dino_blocks),
         "l2sp_weight": str(l2sp_weight),
     }
@@ -1452,28 +1515,66 @@ def _run_training(
                 discriminator_ddp.no_sync() if distributed.enabled else nullcontext()
             )
             with sync_context:
-                real_logits = discriminator_ddp(
+                real_patch_logits, real_global_logits = discriminator_ddp(
                     real_images,
                     for_generator=False,
                     augment=True,
                     generator=augment_generator,
+                    return_global=True,
                 )
-                require_distributed_finite(distributed, "real logits", real_logits)
-                real_hinge = F.relu(1.0 - real_logits.float()).flatten(1).mean(1).mean()
+                require_distributed_finite(
+                    distributed,
+                    "real logits",
+                    real_patch_logits,
+                    real_global_logits,
+                )
+                real_patch_hinge = (
+                    F.relu(1.0 - real_patch_logits.float())
+                    .flatten(1)
+                    .mean(1)
+                    .mean()
+                )
+                real_global_hinge = F.relu(
+                    1.0 - real_global_logits.float()
+                ).mean()
+                real_hinge = (
+                    real_patch_hinge + global_loss_weight * real_global_hinge
+                ) / (1.0 + global_loss_weight)
                 real_hinge.backward()
-            detached_real_logits = real_logits.detach()
-            del real_logits, real_hinge
-            fake_logits = discriminator_ddp(
+            detached_real_patch_logits = real_patch_logits.detach()
+            detached_real_global_logits = real_global_logits.detach()
+            del real_patch_logits, real_global_logits
+            del real_patch_hinge, real_global_hinge, real_hinge
+            fake_patch_logits, fake_global_logits = discriminator_ddp(
                 discriminator_fake.pixels.detach(),
                 for_generator=False,
                 augment=True,
                 generator=augment_generator,
+                return_global=True,
             )
-            require_distributed_finite(distributed, "fake logits", fake_logits)
-            fake_hinge = F.relu(1.0 + fake_logits.float()).flatten(1).mean(1).mean()
+            require_distributed_finite(
+                distributed,
+                "fake logits",
+                fake_patch_logits,
+                fake_global_logits,
+            )
+            fake_patch_hinge = (
+                F.relu(1.0 + fake_patch_logits.float())
+                .flatten(1)
+                .mean(1)
+                .mean()
+            )
+            fake_global_hinge = F.relu(
+                1.0 + fake_global_logits.float()
+            ).mean()
+            fake_hinge = (
+                fake_patch_hinge + global_loss_weight * fake_global_hinge
+            ) / (1.0 + global_loss_weight)
             fake_hinge.backward()
-            detached_fake_logits = fake_logits.detach()
-            del fake_logits, fake_hinge
+            detached_fake_patch_logits = fake_patch_logits.detach()
+            detached_fake_global_logits = fake_global_logits.detach()
+            del fake_patch_logits, fake_global_logits
+            del fake_patch_hinge, fake_global_hinge, fake_hinge
             discriminator_grad_norm = _grad_norm(
                 discriminator_parameters, max_discriminator_grad_norm
             )
@@ -1484,9 +1585,14 @@ def _run_training(
             discriminator_step += 1
             discriminator_optimizer.zero_grad(set_to_none=True)
             _, discriminator_metrics = discriminator_hinge_loss(
-                detached_real_logits, detached_fake_logits
+                detached_real_patch_logits,
+                detached_fake_patch_logits,
+                real_global_logits=detached_real_global_logits,
+                fake_global_logits=detached_fake_global_logits,
+                global_weight=global_loss_weight,
             )
-            del detached_real_logits, detached_fake_logits
+            del detached_real_patch_logits, detached_fake_patch_logits
+            del detached_real_global_logits, detached_fake_global_logits
             _sync(device)
             discriminator_seconds = time.perf_counter() - discriminator_start
 
@@ -1518,21 +1624,25 @@ def _run_training(
                     distributed, "generator replay pixels", replay.pixels
                 )
                 with discriminator.frozen_for_generator():
-                    generator_logits = discriminator(
+                    generator_patch_logits, generator_global_logits = discriminator(
                         replay.pixels,
                         for_generator=True,
                         augment=True,
                         generator=augment_generator,
+                        return_global=True,
                     )
                     adversarial_loss, generator_metrics = generator_hinge_loss(
-                        generator_logits
+                        generator_patch_logits,
+                        global_logits=generator_global_logits,
+                        global_weight=global_loss_weight,
                     )
                     regularization = l2sp()
                     generator_loss = adversarial_loss + l2sp_weight * regularization
                     require_distributed_finite(
                         distributed,
                         "generator loss",
-                        generator_logits,
+                        generator_patch_logits,
+                        generator_global_logits,
                         adversarial_loss,
                         regularization,
                         generator_loss,
@@ -1555,7 +1665,8 @@ def _run_training(
                     "g_l2sp": regularization.detach(),
                     "g_l2sp_weighted": (l2sp_weight * regularization).detach(),
                 }
-                del replay, generator_logits, adversarial_loss
+                del replay, generator_patch_logits, generator_global_logits
+                del adversarial_loss
                 del regularization, generator_loss
                 _sync(device)
                 generator_seconds = time.perf_counter() - generator_start
