@@ -840,10 +840,7 @@ def main(
         if resume_state is not None:
             sampler_state = resume_state["sampler"]
             data_epoch = int(sampler_state.get("epoch", 0))
-            epoch_sampler.set_epoch(
-                data_epoch,
-                start_index=int(sampler_state.get("start_index", 0)),
-            )
+            epoch_sampler.load_state_dict(sampler_state)
         loader = DataLoader(
             dataset,
             batch_size=batch_size,

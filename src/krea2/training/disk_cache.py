@@ -18,6 +18,10 @@ CACHE_FORMAT = "krea2-sft-cache"
 CACHE_VERSION = 2
 MANIFEST_NAME = "manifest.json"
 
+SHARD_SAMPLER_LEGACY_ORDER = 1
+SHARD_SAMPLER_LOCALITY_ORDER = 2
+SHARD_SAMPLER_ORDER_VERSION = SHARD_SAMPLER_LOCALITY_ORDER
+
 
 def _json_digest(value: dict) -> str:
     encoded = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
@@ -295,7 +299,7 @@ def collate_disk_cached_sft(batch):
 
 
 class DistributedShardSampler(Sampler[int]):
-    """Give all DDP ranks the same resolution at every optimizer update."""
+    """Give all DDP ranks one resolution while retaining shard locality."""
 
     def __init__(
         self,
@@ -305,6 +309,7 @@ class DistributedShardSampler(Sampler[int]):
         num_replicas: int = 1,
         rank: int = 0,
         seed: int = 0,
+        order_version: int = SHARD_SAMPLER_ORDER_VERSION,
     ):
         self.bucket_shards = {
             str(bucket): [list(map(int, shard)) for shard in shards]
@@ -319,12 +324,18 @@ class DistributedShardSampler(Sampler[int]):
         self.num_replicas = int(num_replicas)
         self.rank = int(rank)
         self.seed = int(seed)
+        self.order_version = int(order_version)
         self.epoch = 0
         self.start_index = 0
         if self.dataset_size <= 0 or self.batch_size <= 0:
             raise ValueError("invalid dataset or batch size")
         if not 0 <= self.rank < self.num_replicas:
             raise ValueError("invalid distributed sampler rank")
+        if self.order_version not in {
+            SHARD_SAMPLER_LEGACY_ORDER,
+            SHARD_SAMPLER_LOCALITY_ORDER,
+        }:
+            raise ValueError("unsupported distributed sampler order version")
         if not self.bucket_shards or any(
             not shards or any(not shard for shard in shards)
             for shards in self.bucket_shards.values()
@@ -353,7 +364,7 @@ class DistributedShardSampler(Sampler[int]):
         if not 0 <= self.start_index <= self.num_samples:
             raise ValueError("invalid distributed sampler start index")
 
-    def _local_indices(self) -> list[int]:
+    def _legacy_local_indices(self) -> list[int]:
         generator = torch.Generator(device="cpu").manual_seed(self.seed + self.epoch)
         global_batches: list[list[int]] = []
         for bucket in sorted(self.bucket_shards):
@@ -380,6 +391,69 @@ class DistributedShardSampler(Sampler[int]):
             local.extend(batch[start : start + self.batch_size])
         return local
 
+    def _locality_local_indices(self) -> list[int]:
+        generator = torch.Generator(device="cpu").manual_seed(self.seed + self.epoch)
+        global_runs: list[list[list[int]]] = []
+        for bucket in sorted(self.bucket_shards):
+            shards = self.bucket_shards[bucket]
+            shard_order = torch.randperm(len(shards), generator=generator).tolist()
+            shuffled_shards: list[list[int]] = []
+            bucket_indices: list[int] = []
+            for shard_id in shard_order:
+                shard = shards[shard_id]
+                order = torch.randperm(len(shard), generator=generator).tolist()
+                shuffled = [shard[offset] for offset in order]
+                shuffled_shards.append(shuffled)
+                bucket_indices.extend(shuffled)
+
+            # Emit integral global batches after each shard. At most
+            # ``global_batch - 1`` rows spill into the next shard-sized run,
+            # so sequential workers keep reusing the same loaded shard.
+            bucket_runs: list[list[list[int]]] = []
+            carry: list[int] = []
+            for shuffled in shuffled_shards:
+                carry.extend(shuffled)
+                full_size = len(carry) // self.global_batch * self.global_batch
+                if not full_size:
+                    continue
+                run_indices = carry[:full_size]
+                carry = carry[full_size:]
+                bucket_runs.append(
+                    [
+                        run_indices[offset : offset + self.global_batch]
+                        for offset in range(0, len(run_indices), self.global_batch)
+                    ]
+                )
+
+            padding = self.padded_bucket_sizes[bucket] - len(bucket_indices)
+            if padding:
+                repeats = math.ceil(padding / len(bucket_indices))
+                carry.extend((bucket_indices * repeats)[:padding])
+            if carry:
+                if len(carry) != self.global_batch:
+                    raise RuntimeError("invalid distributed sampler padding")
+                if bucket_runs:
+                    bucket_runs[-1].append(carry)
+                else:
+                    bucket_runs.append([carry])
+            global_runs.extend(bucket_runs)
+
+        # Randomize at shard-sized granularity instead of globally permuting
+        # individual batches. This mixes buckets and shards between epochs
+        # without forcing a large safetensors reload on nearly every update.
+        run_order = torch.randperm(len(global_runs), generator=generator).tolist()
+        start = self.rank * self.batch_size
+        local: list[int] = []
+        for run_id in run_order:
+            for batch in global_runs[run_id]:
+                local.extend(batch[start : start + self.batch_size])
+        return local
+
+    def _local_indices(self) -> list[int]:
+        if self.order_version == SHARD_SAMPLER_LEGACY_ORDER:
+            return self._legacy_local_indices()
+        return self._locality_local_indices()
+
     def __iter__(self):
         local = self._local_indices()
         return iter(local[self.start_index :])
@@ -394,7 +468,42 @@ class DistributedShardSampler(Sampler[int]):
             "num_replicas": self.num_replicas,
             "rank": self.rank,
             "seed": self.seed,
+            "order_version": self.order_version,
             "bucket_sizes": self.bucket_sizes,
             "epoch": self.epoch,
             "start_index": self.start_index,
         }
+
+    def load_state_dict(self, state: dict) -> None:
+        expected = {
+            "dataset_size": self.dataset_size,
+            "batch_size": self.batch_size,
+            "num_replicas": self.num_replicas,
+            "seed": self.seed,
+            "bucket_sizes": self.bucket_sizes,
+        }
+        mismatches = {
+            key: (state.get(key), value)
+            for key, value in expected.items()
+            if state.get(key) != value
+        }
+        if mismatches:
+            details = ", ".join(
+                f"{key}: saved={saved!r}, current={current!r}"
+                for key, (saved, current) in sorted(mismatches.items())
+            )
+            raise ValueError(f"incompatible distributed sampler state ({details})")
+
+        # States written before the locality fix used per-batch permutation.
+        # Retaining that layout is necessary for exact mid-epoch resumes.
+        order_version = int(state.get("order_version", SHARD_SAMPLER_LEGACY_ORDER))
+        if order_version not in {
+            SHARD_SAMPLER_LEGACY_ORDER,
+            SHARD_SAMPLER_LOCALITY_ORDER,
+        }:
+            raise ValueError("unsupported distributed sampler order version")
+        self.order_version = order_version
+        self.set_epoch(
+            int(state.get("epoch", 0)),
+            start_index=int(state.get("start_index", 0)),
+        )

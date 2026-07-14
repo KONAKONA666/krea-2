@@ -3,11 +3,14 @@ import tempfile
 from collections import Counter
 from pathlib import Path
 
+import pytest
 import torch
 from PIL import Image
 
 from krea2.training.data import AspectBucket, ImagePromptDataset, read_csv_prompts
 from krea2.training.disk_cache import (
+    SHARD_SAMPLER_LEGACY_ORDER,
+    SHARD_SAMPLER_LOCALITY_ORDER,
     DiskCachedSFTDataset,
     DistributedShardSampler,
     cache_config_digest,
@@ -185,3 +188,140 @@ def test_distributed_sampler_handles_dataset_smaller_than_world():
         for rank in range(6)
     ]
     assert [list(sampler) for sampler in samplers] == [[0]] * 6
+
+
+def _synthetic_bucket_shards():
+    bucket_shards = {}
+    index_bucket = {}
+    index_shard = {}
+    next_index = 0
+    for bucket, shard_sizes in {
+        "landscape": [31, 29, 27, 25, 23, 21],
+        "portrait": [30, 28, 26, 24, 22],
+        "square": [33, 27, 21, 15],
+    }.items():
+        bucket_shards[bucket] = []
+        for shard_id, size in enumerate(shard_sizes):
+            shard = list(range(next_index, next_index + size))
+            bucket_shards[bucket].append(shard)
+            index_bucket.update(dict.fromkeys(shard, bucket))
+            index_shard.update(dict.fromkeys(shard, (bucket, shard_id)))
+            next_index += size
+    return bucket_shards, index_bucket, index_shard
+
+
+def _shard_switches(indices, index_shard):
+    return sum(
+        index_shard[left] != index_shard[right]
+        for left, right in zip(indices, indices[1:])
+    )
+
+
+def test_distributed_sampler_retains_shard_locality_while_mixing_buckets():
+    bucket_shards, index_bucket, index_shard = _synthetic_bucket_shards()
+    locality = DistributedShardSampler(
+        bucket_shards,
+        batch_size=1,
+        num_replicas=6,
+        rank=0,
+        seed=123,
+        order_version=SHARD_SAMPLER_LOCALITY_ORDER,
+    )
+    legacy = DistributedShardSampler(
+        bucket_shards,
+        batch_size=1,
+        num_replicas=6,
+        rank=0,
+        seed=123,
+        order_version=SHARD_SAMPLER_LEGACY_ORDER,
+    )
+    locality_indices = list(locality)
+    legacy_indices = list(legacy)
+    locality_switches = _shard_switches(locality_indices, index_shard)
+    legacy_switches = _shard_switches(legacy_indices, index_shard)
+
+    assert locality_switches <= 3 * sum(map(len, bucket_shards.values()))
+    assert legacy_switches > len(legacy_indices) // 2
+    assert locality_switches * 2 < legacy_switches
+    assert len(
+        {
+            index_bucket[left]
+            for left, right in zip(locality_indices, locality_indices[1:])
+            if index_bucket[left] != index_bucket[right]
+        }
+    ) == len(bucket_shards)
+
+    locality.set_epoch(1)
+    assert locality_indices != list(locality)
+
+
+def test_distributed_sampler_resume_is_exact_and_keeps_current_rank():
+    bucket_shards, _, _ = _synthetic_bucket_shards()
+    saved_sampler = DistributedShardSampler(
+        bucket_shards,
+        batch_size=2,
+        num_replicas=3,
+        rank=0,
+        seed=77,
+    )
+    saved_sampler.set_epoch(4, start_index=18)
+    state = saved_sampler.state_dict()
+
+    resumed = DistributedShardSampler(
+        bucket_shards,
+        batch_size=2,
+        num_replicas=3,
+        rank=2,
+        seed=77,
+    )
+    expected = DistributedShardSampler(
+        bucket_shards,
+        batch_size=2,
+        num_replicas=3,
+        rank=2,
+        seed=77,
+    )
+    expected.set_epoch(4)
+    expected_indices = list(expected)[18:]
+    resumed.load_state_dict(state)
+
+    assert resumed.rank == 2
+    assert resumed.order_version == SHARD_SAMPLER_LOCALITY_ORDER
+    assert list(resumed) == expected_indices
+    assert len(resumed) == len(expected_indices)
+
+
+def test_distributed_sampler_legacy_state_preserves_legacy_order():
+    bucket_shards, _, _ = _synthetic_bucket_shards()
+    legacy = DistributedShardSampler(
+        bucket_shards,
+        batch_size=1,
+        num_replicas=6,
+        rank=3,
+        seed=91,
+        order_version=SHARD_SAMPLER_LEGACY_ORDER,
+    )
+    legacy.set_epoch(2, start_index=11)
+    legacy_state = legacy.state_dict()
+    legacy_state.pop("order_version")
+
+    resumed = DistributedShardSampler(
+        bucket_shards,
+        batch_size=1,
+        num_replicas=6,
+        rank=3,
+        seed=91,
+    )
+    resumed.load_state_dict(legacy_state)
+
+    assert resumed.order_version == SHARD_SAMPLER_LEGACY_ORDER
+    assert list(resumed) == list(legacy)
+
+
+def test_distributed_sampler_rejects_incompatible_resume_state():
+    bucket_shards, _, _ = _synthetic_bucket_shards()
+    sampler = DistributedShardSampler(bucket_shards, batch_size=1, seed=5)
+    state = sampler.state_dict()
+    state["dataset_size"] += 1
+    with pytest.raises(ValueError, match="dataset_size"):
+        sampler.load_state_dict(state)
