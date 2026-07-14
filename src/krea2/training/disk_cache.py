@@ -17,6 +17,7 @@ from torch.utils.data import Dataset, Sampler
 CACHE_FORMAT = "krea2-sft-cache"
 CACHE_VERSION = 2
 MANIFEST_NAME = "manifest.json"
+DEFAULT_TEXT_PAD_MULTIPLE = 1
 
 SHARD_SAMPLER_LEGACY_ORDER = 1
 SHARD_SAMPLER_LOCALITY_ORDER = 2
@@ -279,9 +280,66 @@ class DiskCachedSFTDataset(Dataset):
         return tensors["latents"][local], text, mask
 
 
-def collate_disk_cached_sft(batch):
+def padded_text_length(length: int, multiple: int) -> int:
+    """Round a positive token length up without imposing a maximum length."""
+    length = int(length)
+    multiple = int(multiple)
+    if length <= 0:
+        raise ValueError("text length must be positive")
+    if multiple <= 0:
+        raise ValueError("text padding multiple must be positive")
+    return math.ceil(length / multiple) * multiple
+
+
+def text_padding_config(
+    multiple: int,
+    *,
+    saved_config: dict | None = None,
+) -> dict[str, int]:
+    """Bind non-legacy padding to run state while keeping exact-length resumes."""
+    multiple = int(multiple)
+    if multiple <= 0:
+        raise ValueError("text padding multiple must be positive")
+    saved_has_binding = saved_config is not None and "text_pad_multiple" in saved_config
+    if multiple == 1 and not saved_has_binding:
+        return {}
+    return {"text_pad_multiple": multiple}
+
+
+def pad_text_conditioning(
+    text: torch.Tensor,
+    mask: torch.Tensor,
+    *,
+    multiple: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Mask-pad item or batched text conditioning to a length bucket."""
+    if mask.ndim < 1 or text.ndim < mask.ndim:
+        raise ValueError("text and mask must include a sequence dimension")
+    if tuple(text.shape[: mask.ndim]) != tuple(mask.shape):
+        raise ValueError("text and mask leading dimensions must match")
+    sequence_dim = mask.ndim - 1
+    length = int(mask.shape[-1])
+    target = padded_text_length(length, multiple)
+    mask = mask.bool()
+    if target == length:
+        return text, mask
+
+    text_shape = list(text.shape)
+    text_shape[sequence_dim] = target
+    padded_text = text.new_zeros(text_shape)
+    padded_mask = mask.new_zeros((*mask.shape[:-1], target))
+    slices = [slice(None)] * text.ndim
+    slices[sequence_dim] = slice(0, length)
+    padded_text[tuple(slices)].copy_(text)
+    padded_mask[..., :length].copy_(mask)
+    return padded_text, padded_mask
+
+
+def collate_disk_cached_sft(batch, *, text_pad_multiple: int = 1):
     latents, embeddings, masks = zip(*batch, strict=True)
-    max_tokens = max(item.shape[0] for item in embeddings)
+    max_tokens = padded_text_length(
+        max(item.shape[0] for item in embeddings), text_pad_multiple
+    )
     layers, features = embeddings[0].shape[1:]
     text = torch.zeros(
         len(batch),

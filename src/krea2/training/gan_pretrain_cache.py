@@ -26,7 +26,13 @@ from krea2.training.data import (
     DATASET_FORMATS,
     ImagePromptDataset,
 )
-from krea2.training.disk_cache import DiskCachedSFTDataset, write_json_atomic
+from krea2.training.disk_cache import (
+    DEFAULT_TEXT_PAD_MULTIPLE,
+    DiskCachedSFTDataset,
+    pad_text_conditioning,
+    text_padding_config,
+    write_json_atomic,
+)
 from krea2.training.distributed import destroy_distributed, initialize_distributed
 from krea2.training.gan_sampling import gan_sample_images
 
@@ -254,6 +260,13 @@ def _schedule_record(sample) -> dict:
 @click.option("--image-seed", type=int, default=947000000, show_default=True)
 @click.option("--steps", type=click.IntRange(2), default=20, show_default=True)
 @click.option("--draft-k", type=click.IntRange(1), default=3, show_default=True)
+@click.option(
+    "--text-pad-multiple",
+    type=click.IntRange(1),
+    default=DEFAULT_TEXT_PAD_MULTIPLE,
+    show_default=True,
+    help="mask-pad token length to reduce compiled generator shape variants",
+)
 @click.option("--cfg", type=float, default=4.5, show_default=True)
 @click.option("--y1", type=float, default=0.5, show_default=True)
 @click.option("--y2", type=float, default=1.15, show_default=True)
@@ -277,6 +290,7 @@ def main(
     image_seed,
     steps,
     draft_k,
+    text_pad_multiple,
     cfg,
     y1,
     y2,
@@ -315,6 +329,7 @@ def main(
             image_seed=image_seed,
             steps=steps,
             draft_k=draft_k,
+            text_pad_multiple=text_pad_multiple,
             cfg=cfg,
             y1=y1,
             y2=y2,
@@ -340,6 +355,7 @@ def _run(
     image_seed: int,
     steps: int,
     draft_k: int,
+    text_pad_multiple: int,
     cfg: float,
     y1: float,
     y2: float,
@@ -420,6 +436,7 @@ def _run(
         "image_encoding": "lossless-png-rgb8",
         "aspect_policy": "source-closest-krea2-native-bucket",
     }
+    config.update(text_padding_config(text_pad_multiple))
     if (
         source_dataset.dataset_format != "cc12m-realistic"
         or source_dataset.caption_column != CC12M_DEFAULT_CAPTION_COLUMN
@@ -488,6 +505,10 @@ def _run(
             for done, pair_id in enumerate(missing, start=1):
                 dataset_index = indices[pair_id]
                 latents, text, mask = dataset[dataset_index]
+                text_tokens = int(text.shape[0])
+                text, mask = pad_text_conditioning(
+                    text, mask, multiple=text_pad_multiple
+                )
                 latent_height, latent_width = map(int, latents.shape[-2:])
                 seed = int(image_seed) + pair_id
                 trajectory_generator = torch.Generator(
@@ -540,6 +561,8 @@ def _run(
                     "split": split_for_pair(pair_id),
                     "dataset_index": dataset_index,
                     "prompt": source_dataset.rows[dataset_index]["prompt"],
+                    "text_tokens": text_tokens,
+                    "text_padded_tokens": int(text.shape[0]),
                     "seed": seed,
                     "schedule": _schedule_record(sample),
                     "real_path": real_relative.as_posix(),

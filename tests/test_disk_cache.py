@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from click.testing import CliRunner
 from PIL import Image
 
 from krea2.training.data import AspectBucket, ImagePromptDataset, read_csv_prompts
@@ -15,10 +16,15 @@ from krea2.training.disk_cache import (
     DistributedShardSampler,
     cache_config_digest,
     collate_disk_cached_sft,
+    pad_text_conditioning,
+    padded_text_length,
     shard_path,
+    text_padding_config,
     write_cache_shard,
     write_manifest,
 )
+from krea2.training.state import validate_training_state
+from krea2.training.trainer import main as train_main
 
 
 def test_cc12m_realistic_dataset():
@@ -134,6 +140,101 @@ def test_disk_cache_roundtrip_and_collation():
         assert text.shape == (2, 3, 2, 4)
         assert mask.tolist() == [[True, True, False], [True, True, True]]
         assert not text[0, 2].any()
+
+
+def test_text_padding_buckets_preserve_tokens_and_masks_without_truncation():
+    first = torch.arange(5 * 2 * 3).reshape(5, 2, 3).to(torch.bfloat16)
+    second = torch.arange(33 * 2 * 3).reshape(33, 2, 3).to(torch.bfloat16)
+    latents = [torch.zeros(1, 2, 2), torch.ones(1, 2, 2)]
+    _, text, mask = collate_disk_cached_sft(
+        [
+            (latents[0], first, torch.ones(5, dtype=torch.bool)),
+            (latents[1], second, torch.ones(33, dtype=torch.bool)),
+        ],
+        text_pad_multiple=32,
+    )
+
+    assert text.shape == (2, 64, 2, 3)
+    assert mask.shape == (2, 64)
+    torch.testing.assert_close(text[0, :5], first)
+    torch.testing.assert_close(text[1, :33], second)
+    assert mask[0, :5].all() and not mask[0, 5:].any()
+    assert mask[1, :33].all() and not mask[1, 33:].any()
+    assert not text[0, 5:].any() and not text[1, 33:].any()
+
+    batched = second.unsqueeze(0)
+    batched_mask = torch.ones(1, 33, dtype=torch.bool)
+    padded, padded_mask = pad_text_conditioning(
+        batched, batched_mask, multiple=32
+    )
+    assert padded.shape == (1, 64, 2, 3)
+    torch.testing.assert_close(padded[:, :33], batched)
+    assert padded_mask[:, :33].all() and not padded_mask[:, 33:].any()
+
+    exact = torch.randn(1, 32, 2, 3)
+    exact_mask = torch.ones(1, 32, dtype=torch.bool)
+    unchanged, unchanged_mask = pad_text_conditioning(
+        exact, exact_mask, multiple=32
+    )
+    assert unchanged is exact
+    assert unchanged_mask is exact_mask
+
+    assert padded_text_length(200, 32) == 224
+    assert text_padding_config(1) == {}
+    assert text_padding_config(32) == {"text_pad_multiple": 32}
+    assert text_padding_config(1, saved_config={"text_pad_multiple": 32}) == {
+        "text_pad_multiple": 1
+    }
+    with pytest.raises(ValueError, match="positive"):
+        padded_text_length(33, 0)
+
+
+def test_text_padding_cli_and_exact_resume_compatibility():
+    help_result = CliRunner().invoke(train_main, ["--help"])
+    assert help_result.exit_code == 0
+    assert "--text-pad-multiple INTEGER RANGE" in help_result.output
+    assert "[default: 1;" in help_result.output
+    assert "x>=1]" in help_result.output
+
+    legacy_state = {"compatibility": {"objective": "sft"}}
+    padded_state = {
+        "compatibility": {"objective": "sft", "text_pad_multiple": 32}
+    }
+    legacy_expected = {
+        "objective": "sft",
+        **text_padding_config(
+            1, saved_config=legacy_state["compatibility"]
+        ),
+    }
+    padded_expected = {
+        "objective": "sft",
+        **text_padding_config(
+            32, saved_config=padded_state["compatibility"]
+        ),
+    }
+
+    validate_training_state(legacy_state, legacy_expected)
+    validate_training_state(padded_state, padded_expected)
+    with pytest.raises(ValueError, match="text_pad_multiple"):
+        validate_training_state(
+            legacy_state,
+            {
+                "objective": "sft",
+                **text_padding_config(
+                    32, saved_config=legacy_state["compatibility"]
+                ),
+            },
+        )
+    with pytest.raises(ValueError, match="text_pad_multiple"):
+        validate_training_state(
+            padded_state,
+            {
+                "objective": "sft",
+                **text_padding_config(
+                    1, saved_config=padded_state["compatibility"]
+                ),
+            },
+        )
 
 
 def test_distributed_shard_sampler_covers_cc12m_epoch():

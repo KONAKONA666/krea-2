@@ -8,6 +8,7 @@ import importlib
 import json
 import time
 from contextlib import nullcontext
+from functools import partial
 from pathlib import Path
 
 import click
@@ -48,9 +49,11 @@ from krea2.training.data import (
     sft_dataset_signature,
 )
 from krea2.training.disk_cache import (
+    DEFAULT_TEXT_PAD_MULTIPLE,
     DiskCachedSFTDataset,
     DistributedShardSampler,
     collate_disk_cached_sft,
+    text_padding_config,
 )
 from krea2.training.distributed import (
     destroy_distributed,
@@ -290,6 +293,13 @@ def save_final_sample(
     type=click.Path(exists=True, file_okay=False, path_type=Path),
     help="SFT only: read precomputed latents and text embeddings from disk",
 )
+@click.option(
+    "--text-pad-multiple",
+    default=DEFAULT_TEXT_PAD_MULTIPLE,
+    show_default=True,
+    type=click.IntRange(1),
+    help="disk-cached SFT: mask-pad token length to reduce compiled shape variants",
+)
 @click.option("--prompts", "prompts_path", default=None, type=click.Path(exists=True))
 @click.option("--validation-csv", default=None, type=click.Path(exists=True))
 @click.option("--validation-prompts", default=None, type=click.Path(exists=True))
@@ -479,6 +489,7 @@ def main(
     dataset_format,
     caption_column,
     cache_dir,
+    text_pad_multiple,
     prompts_path,
     validation_csv,
     validation_prompts,
@@ -820,6 +831,15 @@ def main(
         "dataset_size": len(dataset),
         "world_size": distributed.world_size,
     }
+    if cache_on_disk:
+        state_compatibility.update(
+            text_padding_config(
+                text_pad_multiple,
+                saved_config=(
+                    None if resume_state is None else resume_state["compatibility"]
+                ),
+            )
+        )
     if resume_state is not None:
         try:
             validate_training_state(resume_state, state_compatibility)
@@ -850,7 +870,10 @@ def main(
             pin_memory=True,
             persistent_workers=num_workers > 0,
             prefetch_factor=2 if num_workers > 0 else None,
-            collate_fn=collate_disk_cached_sft,
+            collate_fn=partial(
+                collate_disk_cached_sft,
+                text_pad_multiple=text_pad_multiple,
+            ),
         )
         exact_sampler = epoch_sampler
         echo(
@@ -860,7 +883,8 @@ def main(
                 for name, count in sorted(epoch_sampler.bucket_sizes.items())
             )
             + f" updates_per_epoch={epoch_sampler.updates} "
-            + f"padding={epoch_sampler.padding}"
+            + f"padding={epoch_sampler.padding} "
+            + f"text_pad_multiple={text_pad_multiple}"
         )
     elif save_training_state is not None or resume_state is not None:
         exact_sampler = StatefulShuffleBatchSampler(
@@ -928,6 +952,7 @@ def main(
         "cache_dir": "" if cache_dir is None else str(cache_dir),
         "dataset_format": dataset_format,
         "caption_column": "" if caption_column is None else caption_column,
+        "text_pad_multiple": str(text_pad_multiple if cache_on_disk else 1),
         "cache_text": str(objective == "draft"),
         "vae_encoder_offloaded": ",".join(offloaded_vae_modules),
         "flow_convention": "krea_t1_noise_t0_data",

@@ -59,6 +59,7 @@ def test_manifest_contains_streaming_jsonl_and_fingerprint(tmp_path):
         "selection": {"seed": 7},
         "dataset_format": "image-prompt",
         "caption_column": "prompt",
+        "text_pad_multiple": 32,
     }
     records = [
         {
@@ -81,11 +82,16 @@ def test_manifest_contains_streaming_jsonl_and_fingerprint(tmp_path):
     assert manifest["validation_count"] == VALIDATION_COUNT
     assert manifest["config"]["dataset_format"] == "image-prompt"
     assert manifest["config"]["caption_column"] == "prompt"
+    assert manifest["config"]["text_pad_multiple"] == 32
     assert len(manifest["fingerprint"]) == 64
     assert jsonl == records
 
 
 def test_cli_forwards_source_csv_schema_with_legacy_defaults(tmp_path, monkeypatch):
+    help_result = CliRunner().invoke(main, ["--help"])
+    assert help_result.exit_code == 0
+    assert "--text-pad-multiple INTEGER RANGE" in help_result.output
+
     raw_checkpoint = tmp_path / "raw.safetensors"
     base_lora = tmp_path / "base_lora.safetensors"
     csv_path = tmp_path / "labels.csv"
@@ -128,6 +134,8 @@ def test_cli_forwards_source_csv_schema_with_legacy_defaults(tmp_path, monkeypat
             "image-prompt",
             "--caption-column",
             "prompt",
+            "--text-pad-multiple",
+            "64",
         ],
     )
 
@@ -135,5 +143,7 @@ def test_cli_forwards_source_csv_schema_with_legacy_defaults(tmp_path, monkeypat
     assert pexels.exit_code == 0, pexels.output
     assert captured[0]["dataset_format"] == "cc12m-realistic"
     assert captured[0]["caption_column"] is None
+    assert captured[0]["text_pad_multiple"] == 1
     assert captured[1]["dataset_format"] == "image-prompt"
     assert captured[1]["caption_column"] == "prompt"
+    assert captured[1]["text_pad_multiple"] == 64

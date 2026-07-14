@@ -13,6 +13,7 @@ import os
 import time
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
+from functools import partial
 from pathlib import Path
 
 import click
@@ -45,9 +46,12 @@ from krea2.training.data import (
     ImagePromptDataset,
 )
 from krea2.training.disk_cache import (
+    DEFAULT_TEXT_PAD_MULTIPLE,
     DiskCachedSFTDataset,
     DistributedShardSampler,
     collate_disk_cached_sft,
+    pad_text_conditioning,
+    text_padding_config,
 )
 from krea2.training.distributed import (
     destroy_distributed,
@@ -89,6 +93,7 @@ class GANConfig:
     discriminator_init: str | None = None
     batch_size: int = 1
     num_workers: int = 0
+    text_pad_multiple: int = DEFAULT_TEXT_PAD_MULTIPLE
     seed: int = 42
     steps: int = 20
     draft_k: int = 3
@@ -556,6 +561,7 @@ def run_validation(
     y1: float,
     y2: float,
     mu: float | None,
+    text_pad_multiple: int,
     distributed,
 ) -> list[dict]:
     """Generate deterministic deployment-schedule validation images per rank."""
@@ -579,6 +585,9 @@ def run_validation(
     ):
         dataset_index = indices[validation_position]
         _, text, mask = dataset[dataset_index]
+        text, mask = pad_text_conditioning(
+            text, mask, multiple=text_pad_multiple
+        )
         image_seed = seed + validation_position
         sample = gan_sample_images(
             root_generator,
@@ -760,6 +769,13 @@ def _validate_args(
 @click.option("--epochs", type=int, default=None)
 @click.option("--batch-size", type=int, default=1, show_default=True)
 @click.option("--num-workers", type=int, default=0, show_default=True)
+@click.option(
+    "--text-pad-multiple",
+    type=click.IntRange(1),
+    default=DEFAULT_TEXT_PAD_MULTIPLE,
+    show_default=True,
+    help="mask-pad token length to reduce compiled generator shape variants",
+)
 @click.option("--seed", type=int, default=42, show_default=True)
 @click.option("--steps", type=int, default=20, show_default=True)
 @click.option("--draft-k", type=int, default=3, show_default=True)
@@ -834,6 +850,7 @@ def main(
     epochs,
     batch_size,
     num_workers,
+    text_pad_multiple,
     seed,
     steps,
     draft_k,
@@ -915,6 +932,7 @@ def main(
             epochs=epochs,
             batch_size=batch_size,
             num_workers=num_workers,
+            text_pad_multiple=text_pad_multiple,
             seed=seed,
             steps=steps,
             draft_k=draft_k,
@@ -969,6 +987,7 @@ def _run_training(
     epochs: int | None,
     batch_size: int,
     num_workers: int,
+    text_pad_multiple: int,
     seed: int,
     steps: int,
     draft_k: int,
@@ -1076,7 +1095,10 @@ def _run_training(
         pin_memory=True,
         persistent_workers=num_workers > 0,
         prefetch_factor=2 if num_workers > 0 else None,
-        collate_fn=collate_disk_cached_sft,
+        collate_fn=partial(
+            collate_disk_cached_sft,
+            text_pad_multiple=text_pad_multiple,
+        ),
     )
     updates_to_run = (
         int(train_steps) if train_steps is not None else int(epochs) * sampler.updates
@@ -1184,6 +1206,7 @@ def _run_training(
         discriminator_init=discriminator_init_record,
         batch_size=batch_size,
         num_workers=num_workers,
+        text_pad_multiple=text_pad_multiple,
         seed=seed,
         steps=steps,
         draft_k=draft_k,
@@ -1235,6 +1258,14 @@ def _run_training(
         "wandb_project": wandb_project,
         "generator_optimizer_moment_offload": "cpu_between_updates",
     }
+    compatibility.update(
+        text_padding_config(
+            text_pad_multiple,
+            saved_config=(
+                None if resume_state is None else resume_state["compatibility"]
+            ),
+        )
+    )
     if (
         source_dataset.dataset_format != "cc12m-realistic"
         or source_dataset.caption_column != CC12M_DEFAULT_CAPTION_COLUMN
@@ -1372,6 +1403,7 @@ def _run_training(
         "l2sp_weight": str(l2sp_weight),
         "dataset_format": source_dataset.dataset_format,
         "caption_column": source_dataset.caption_column,
+        "text_pad_multiple": str(text_pad_multiple),
     }
     if discriminator_init_record is not None:
         metadata.update(
@@ -1407,6 +1439,7 @@ def _run_training(
             y1=y1,
             y2=y2,
             mu=mu,
+            text_pad_multiple=text_pad_multiple,
             distributed=distributed,
         )
         if distributed.is_main:
@@ -1624,6 +1657,8 @@ def _run_training(
             _sync(device)
             step_seconds = time.perf_counter() - step_start
             height, width = map(int, real_images.shape[-2:])
+            text_tokens = int(text_embeddings.shape[1])
+            text_valid_tokens = text_masks.sum(dim=1).float().mean()
             prefixed_discriminator = {
                 f"discriminator/{name}": value
                 for name, value in discriminator_metrics.items()
@@ -1649,6 +1684,12 @@ def _run_training(
                 "data/epoch": data_epoch,
                 "data/height": height,
                 "data/width": width,
+                "data/text_tokens": text_tokens,
+                "data/text_valid_tokens": text_valid_tokens,
+                "data/text_padding_tokens": text_tokens - text_valid_tokens,
+                "data/text_padding_fraction": (
+                    (text_tokens - text_valid_tokens) / text_tokens
+                ),
                 "data/dino_patch_count": (height // 16) * (width // 16),
                 "performance/generation_seconds": generation_seconds,
                 "performance/discriminator_seconds": discriminator_seconds,

@@ -157,6 +157,7 @@ def test_cli_documents_twenty_step_defaults():
     assert "--discriminator-init FILE" in result.output
     assert "--dataset-format [image-prompt|cc12m-realistic]" in result.output
     assert "--caption-column TEXT" in result.output
+    assert "--text-pad-multiple INTEGER RANGE" in result.output
     assert "[default: cc12m-realistic]" in result.output
     assert "[default: 20]" in result.output
     assert Path("scripts/train_gan.py").is_file()
@@ -212,6 +213,8 @@ def test_cli_forwards_source_csv_schema_with_legacy_defaults(tmp_path, monkeypat
             "image-prompt",
             "--caption-column",
             "prompt",
+            "--text-pad-multiple",
+            "64",
         ],
     )
 
@@ -219,8 +222,10 @@ def test_cli_forwards_source_csv_schema_with_legacy_defaults(tmp_path, monkeypat
     assert pexels.exit_code == 0, pexels.output
     assert captured[0]["dataset_format"] == "cc12m-realistic"
     assert captured[0]["caption_column"] is None
+    assert captured[0]["text_pad_multiple"] == 1
     assert captured[1]["dataset_format"] == "image-prompt"
     assert captured[1]["caption_column"] == "prompt"
+    assert captured[1]["text_pad_multiple"] == 64
 
 
 def test_pretrained_discriminator_init_strictly_restores_trainable_subset(tmp_path):

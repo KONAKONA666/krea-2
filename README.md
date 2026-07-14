@@ -120,6 +120,7 @@ export OSS_RAW=/home/gpuhead-2/krea2-raw.safetensors
 uv run --extra train torchrun --standalone --nproc_per_node=6 scripts/train.py \
   --objective sft \
   --cache-dir /home/gpuhead-2/cc12m/krea2_sft_cache_multires_short \
+  --text-pad-multiple 32 \
   --epochs 1 --batch-size 1 \
   --rank 64 --lora-alpha 64 --lora-target all --lr 5e-5 \
   --checkpoint oss_raw --quantization-type rowwise --compile-mode none \
@@ -134,6 +135,11 @@ uv run --extra train torchrun --standalone --nproc_per_node=6 scripts/train.py \
 installed PyTorch build, compiled blocks are incompatible with activation
 checkpoint recomputation, while disabling checkpointing exceeds 24 GiB at the
 3:2 and 2:3 resolutions.
+
+Disk-cached training can mask-pad text to a fixed length multiple so the DiT
+reuses compiled shapes instead of specializing on every caption length. The
+legacy-safe default is `--text-pad-multiple 1`; use `32` to bucket lengths
+without truncating any tokens. The value is bound into exact-resume metadata.
 
 ### Completed CC12M realistic run
 
@@ -201,6 +207,7 @@ Run the 100-step six-GPU pilot:
 ```bash
 uv run --extra train torchrun --standalone --nproc_per_node=6 \
   scripts/train_gan.py \
+  --text-pad-multiple 32 \
   --train-steps 100 \
   --output-dir runs/diffusiongan-pilot
 ```
@@ -213,6 +220,7 @@ buffer, and rejects checkpoints trained with a different unfrozen-block count:
 ```bash
 uv run --extra train torchrun --standalone --nproc_per_node=6 \
   scripts/train_gan.py \
+  --text-pad-multiple 32 \
   --discriminator-init \
     runs/dinov3-discriminator-pretrain/discriminator_pretrained.safetensors \
   --train-steps 100 \
@@ -224,6 +232,7 @@ Run one complete cached-dataset epoch after the pilot succeeds:
 ```bash
 uv run --extra train torchrun --standalone --nproc_per_node=6 \
   scripts/train_gan.py \
+  --text-pad-multiple 32 \
   --epochs 1 \
   --validation-every 100 \
   --validation-size 18 \
@@ -243,6 +252,7 @@ is removed. Resume with:
 ```bash
 uv run --extra train torchrun --standalone --nproc_per_node=6 \
   scripts/train_gan.py \
+  --text-pad-multiple 32 \
   --train-steps 1000 \
   --resume-training-state \
     runs/diffusiongan-cc12m-full/training_state_latest.pt \
