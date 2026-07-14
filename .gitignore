@@ -14,5 +14,6 @@ __pycache__/
 runs/
 docs/
 antelopev2/
+pexels_woman_solo/
 *.safetensors
 *.onnx.part
